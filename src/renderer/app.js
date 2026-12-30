@@ -344,7 +344,12 @@ async function loadSource(name, bytes, path) {
       const ok = await showModal('需要密碼', '<div class="row"><label>開啟密碼</label><input id="open-pw" type="password"></div>');
       if (!ok) throw new Error('已取消開啟');
       usedPassword = $('#open-pw').value;
-      doc = await pdfjsLib.getDocument({ data: bytes.slice(), password: usedPassword, cMapUrl: CMAPS, cMapPacked: true, standardFontDataUrl: STD_FONTS }).promise;
+      try {
+        doc = await pdfjsLib.getDocument({ data: bytes.slice(), password: usedPassword, cMapUrl: CMAPS, cMapPacked: true, standardFontDataUrl: STD_FONTS }).promise;
+      } catch (pwErr) {
+        if (pwErr && pwErr.name === 'PasswordException') throw new Error('密碼不正確或文件損壞，無法開啟。');
+        throw pwErr;
+      }
     } else if (err && /Invalid PDF|No PDF header/i.test(err.message || '')) {
       throw new Error('檔案損壞或不是 PDF，無法開啟。');
     } else throw err;
@@ -353,8 +358,18 @@ async function loadSource(name, bytes, path) {
   try {
     const probe = await PDFLib.PDFDocument.load(bytes.slice(), { ignoreEncryption: true });
     if (probe.isEncrypted) {
-      const dec = await window.api.decryptPdf(Array.from(bytes), usedPassword || '');
-      bytes = new Uint8Array(dec);
+      let dec = window.api.decryptPdf ? await window.api.decryptPdf(bytes, usedPassword || '') : null;
+      if (!dec || !(dec.byteLength || dec.length)) {
+        const srcDoc = await PDFLib.PDFDocument.load(bytes.slice(), { password: usedPassword || '' });
+        const outDoc = await PDFLib.PDFDocument.create();
+        const copied = await outDoc.copyPages(srcDoc, srcDoc.getPageIndices());
+        copied.forEach(pg => outDoc.addPage(pg));
+        try { if (srcDoc.getTitle()) outDoc.setTitle(srcDoc.getTitle()); } catch (_) {}
+        try { if (srcDoc.getAuthor()) outDoc.setAuthor(srcDoc.getAuthor()); } catch (_) {}
+        try { if (srcDoc.getSubject()) outDoc.setSubject(srcDoc.getSubject()); } catch (_) {}
+        dec = await outDoc.save();
+      }
+      bytes = dec instanceof Uint8Array ? dec : new Uint8Array(dec);
       doc = await pdfjsLib.getDocument({ data: bytes.slice(), cMapUrl: CMAPS, cMapPacked: true, standardFontDataUrl: STD_FONTS }).promise;
       status('此文件已加密，已解密開啟；另存時可再加密');
     }
@@ -7408,8 +7423,8 @@ const actions = {
             ? PDFLib.decodePDFRawStream(info.stream).decode()
             : info.rawBytes;
           const pixels = info.width * info.height;
-          const isRgb = info.colorSpace === '/DeviceRGB' && decoded.length >= pixels * 3;
-          const isGray = info.colorSpace === '/DeviceGray' && decoded.length >= pixels;
+          const isRgb = info.colorSpace === '/DeviceRGB' && decoded.length === pixels * 3;
+          const isGray = info.colorSpace === '/DeviceGray' && decoded.length === pixels;
           if (!isRgb && !isGray) return null;
           srcCanvas = document.createElement('canvas');
           srcCanvas.width = info.width; srcCanvas.height = info.height;
@@ -9530,13 +9545,16 @@ async function openVisualDiffModal(startPageIdx) {
       const modeBtns = { side: $('#vd-m-side'), overlay: $('#vd-m-overlay'), wipe: $('#vd-m-wipe') };
       const threshEl = $('#vd-thresh');
 
+      let paintToken = 0;
       async function paint() {
+        const tok = ++paintToken;
         pageLbl.textContent = (pageIdx + 1) + ' / ' + totalPages;
         btnPrev.disabled = pageIdx <= 0;
         btnNext.disabled = pageIdx >= totalPages - 1;
         badge.textContent = '比對計算中…';
         Object.keys(modeBtns).forEach(k => modeBtns[k].classList.toggle('on', k === mode));
         await renderPairPixels(pageIdx);
+        if (tok !== paintToken) return;
         const { diffC, res } = makeDiffCanvas();
         badge.textContent = res.diffPixels === 0 ? '無像素差異' : ('差異 ' + res.diffPercent + '%');
         stage.innerHTML = '';
@@ -10365,7 +10383,7 @@ Object.assign(actions, {
     /* wang 2026-12-28：關於框加上 GitHub repo 網址（#335）。
        點選走既有 openExternal 用系統瀏覽器開啟，不在 WebView 內導航。 */
     const repoUrl = 'https://github.com/shane7538-boop/PingtungWanDan-PDF-Editor';
-    await showModal('關於 PWD-Editor v12.11.1',
+    await showModal('關於 PWD-Editor v12.11.2',
       '<p>PWD-Editor（PingtungWanDan PDF Editor），原創開發的離線 PDF 編輯器，繁體中文介面。</p>' +
       '<p>GitHub 專案網址：<a href="#" id="about-repo-link" class="about-repo-link">' + repoUrl + '</a></p>' +
       '<p class="hint">完整功能對照表請看 ZIP 裡的「功能對照表.txt」，逐項標示已完成／部分完成／未完成。' +

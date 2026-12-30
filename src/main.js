@@ -7,7 +7,7 @@ let win = null;
 function createWindow() {
   win = new BrowserWindow({
     width: 1500, height: 950, minWidth: 1024, minHeight: 640,
-    title: 'PWD-Editor v12.11.1',
+    title: 'PWD-Editor v12.11.2',
     // Windows 工作列/標題列圖示：明確指定，避免退回通用視窗圖示
     icon: path.join(__dirname, '..', 'src-tauri', 'icons', 'icon.png'),
     skipTaskbar: false,
@@ -312,6 +312,8 @@ ipcMain.handle('ocr-cancel', async () => {
 });
 ipcMain.handle('encrypt-pdf', async (_e, bytes, opts) =>
   require('./protect.js').encryptPdf(new Uint8Array(bytes), opts));
+ipcMain.handle('decrypt-pdf', async (_e, bytes, password) =>
+  require('./protect.js').decryptPdf(new Uint8Array(bytes), password));
 ipcMain.handle('sign-pdf', async (_e, bytes, opts) =>
   require('./protect.js').signPdfBytes(new Uint8Array(bytes), opts));
 

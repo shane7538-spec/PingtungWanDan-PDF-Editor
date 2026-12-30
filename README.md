@@ -24,7 +24,8 @@
 
 | 版本 | 說明 |
 | --- | --- |
-| **[v12.11.1（Latest）](https://github.com/shane7538-spec/PingtungWanDan-PDF-Editor/releases/tag/v12.11.1)** | 同步上游 `v12.10.42`–`v12.10.44`（#406/#408/#411/#413/#414/#415/#419/#421 實機修正、#425 五項安全修復與 `pdfjs-dist 4.10.38`），完整保留本分支新增之 PDF 增量儲存、進階最佳化、視覺並排比對、雙面交錯／空白頁處理、角度半徑測量、頁面重新著色與權限檔數位簽章修復。詳見 [RELEASE-v12.11.1.md](RELEASE-v12.11.1.md) |
+| **[v12.11.2（Latest）](https://github.com/shane7538-spec/PingtungWanDan-PDF-Editor/releases/tag/v12.11.2)** | 全面體檢穩定版修復六項：補齊 Electron＋Tauri 加密 PDF 解密開啟通道（`decryptPdf`，開啟密碼／權限密碼開啟與另存不再誤報或空白，並消除大檔記憶體峰值）；修復點選上層批註時被底層 PDF 向量框搶走選取與縮放控制點；修正旋轉 90°／270° 頁面重新著色長寬比；進階最佳化跳過帶 `/DecodeParms`（PNG Predictor）或自訂 `/Decode` 圖片以保真；增量儲存支援 `/Ink`、`/PolyLine`、`/Circle` 並對圖片／簽名誠實阻擋；視覺比對連按翻頁防競態，新增 35 項端對端存檔重開實測。詳見 [RELEASE-v12.11.2.md](RELEASE-v12.11.2.md) |
+| **[v12.11.1](https://github.com/shane7538-spec/PingtungWanDan-PDF-Editor/releases/tag/v12.11.1)** | 同步上游 `v12.10.42`–`v12.10.44`（#406/#408/#411/#413/#414/#415/#419/#421 實機修正、#425 五項安全修復與 `pdfjs-dist 4.10.38`），完整保留本分支新增之 PDF 增量儲存、進階最佳化、視覺並排比對、雙面交錯／空白頁處理、角度半徑測量、頁面重新著色與權限檔數位簽章修復。詳見 [RELEASE-v12.11.1.md](RELEASE-v12.11.1.md) |
 | **[v12.11.0](https://github.com/shane7538-spec/PingtungWanDan-PDF-Editor/releases/tag/v12.11.0)** | 新增 PDF 增量儲存（#5，保留數位簽章）、進階最佳化（圖片降取樣／JPEG 重壓縮／灰階／去縮圖與中繼資料）、視覺並排／疊圖／捲簾文件比對、雙面掃描交錯合併、空白頁偵測刪除／分割、角度與半徑測量工具、頁面重新著色。詳見 [RELEASE-v12.11.0.md](RELEASE-v12.11.0.md) |
 | **[v12.10.44](https://github.com/shane7538-boop/PingtungWanDan-PDF-Editor/releases/tag/v12.10.44)** | 安全性修復五項（#425、PR #426）：匯入設定不帶 CAD 程式路徑與本機端點、CAD 自訂路徑檔名白名單、內部介面剝除測試覆寫欄位、GGUF 模型下載釘版本並驗 SHA-256 才轉正、非本機明文 HTTP 不送 API 金鑰、pdf.js 升級 4.10.38。詳見 [RELEASE-v12.10.44.md](RELEASE-v12.10.44.md) |
 | **[v12.10.43](https://github.com/shane7538-boop/PingtungWanDan-PDF-Editor/releases/tag/v12.10.43)** | 整合三件實機修正（#422、#423、#424）：翻譯取代執行逐段跳過空譯文段、其餘照常取代（全選不勾空段）；編輯文字進行中一律顯示右側屬性窗、面板改樣式即時生效不結束編輯；透明底圖片移動／編輯不變白框、多段 cm 移動存檔重開圖片不消失。詳見 [RELEASE-v12.10.43.md](RELEASE-v12.10.43.md) |

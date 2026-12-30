@@ -278,9 +278,13 @@
     };
   }
 
+  function toUint8(bytes) {
+    return bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  }
+
   async function encryptPdfFrontend(bytes, opts) {
     var PDFLib = window.PDFLib;
-    var doc = await PDFLib.PDFDocument.load(bytes, { ignoreEncryption: true });
+    var doc = await PDFLib.PDFDocument.load(toUint8(bytes), { ignoreEncryption: true });
     var p = (opts && opts.permissions) || {};
     doc.encrypt({
       algorithm: opts.algorithm === 'AES-128' ? 'AES-128' : 'AES-256',
@@ -299,11 +303,25 @@
     return doc.save();
   }
 
+  async function decryptPdfFrontend(bytes, password) {
+    var PDFLib = window.PDFLib;
+    var src = await PDFLib.PDFDocument.load(toUint8(bytes), { password: password || '' });
+    var out = await PDFLib.PDFDocument.create();
+    var copied = await out.copyPages(src, src.getPageIndices());
+    copied.forEach(function (pg) { out.addPage(pg); });
+    try { if (src.getTitle()) out.setTitle(src.getTitle()); } catch (e) { /* ignore */ }
+    try { if (src.getAuthor()) out.setAuthor(src.getAuthor()); } catch (e) { /* ignore */ }
+    try { if (src.getSubject()) out.setSubject(src.getSubject()); } catch (e) { /* ignore */ }
+    try { if (src.getKeywords()) out.setKeywords([src.getKeywords()]); } catch (e) { /* ignore */ }
+    return out.save();
+  }
+
   function bytesToLatin1(bytes) {
+    var u8 = toUint8(bytes);
     var s = '';
     var CHUNK = 0x8000;
-    for (var i = 0; i < bytes.length; i += CHUNK)
-      s += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+    for (var i = 0; i < u8.length; i += CHUNK)
+      s += String.fromCharCode.apply(null, u8.subarray(i, i + CHUNK));
     return s;
   }
 
@@ -313,7 +331,7 @@
     var forge = window.forge;
     if (!forge) throw new Error('簽章元件載入失敗，請重新開啟程式再試');
     var PDFLib = window.PDFLib;
-    var doc = await PDFLib.PDFDocument.load(bytes, { ignoreEncryption: true });
+    var doc = await PDFLib.PDFDocument.load(toUint8(bytes), { ignoreEncryption: true });
     if (!doc.getPageCount()) throw new Error('文件沒有頁面，無法簽署');
     var page = doc.getPage(0);
     var ctx = doc.context;
@@ -838,6 +856,7 @@
     },
     onOcrProgress: function (cb) { ocrState.progressCb = cb; },
     encryptPdf: function (bytes, opts) { return encryptPdfFrontend(bytes, opts); },
+    decryptPdf: function (bytes, password) { return decryptPdfFrontend(bytes, password); },
     signPdf: function (bytes, opts) { return signPdfFrontend(bytes, opts); },
     officeToPdf: async function (name, bytes) {
       var r = await invoke('office_to_pdf', {

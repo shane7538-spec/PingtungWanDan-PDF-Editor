@@ -136,6 +136,26 @@ function bytesEqualPrefix(orig, next) {
     !Inc.canIncrementalSave({ sources: [{ bytes: baseBytes, pageCount: 2 }], pages: [{ src: 0, srcIndex: 0, anns: [] }] }).ok);
   check('canIncrementalSave：含 eraseRect 原文擦除拒絕',
     !Inc.canIncrementalSave({ sources: [{ bytes: baseBytes, pageCount: 1 }], pages: [{ src: 0, srcIndex: 0, anns: [{ type: 'textblock', eraseRect: { x: 0, y: 0, w: 10, h: 10 } }] }] }).ok);
+  check('canIncrementalSave：含圖片／手寫簽名或 dataUrl 拒絕',
+    !Inc.canIncrementalSave({ sources: [{ bytes: baseBytes, pageCount: 1 }], pages: [{ src: 0, srcIndex: 0, anns: [{ type: 'image', dataUrl: 'data:image/png;base64,AA==' }] }] }).ok &&
+    !Inc.canIncrementalSave({ sources: [{ bytes: baseBytes, pageCount: 1 }], pages: [{ src: 0, srcIndex: 0, anns: [{ type: 'signature', dataUrl: 'data:image/png;base64,AA==' }] }] }).ok);
+
+  // 8. Ink / PolyLine / Circle 註解序列化驗證
+  const rExtra = await Inc.buildIncrementalPdf({
+    PDFLib,
+    origBytes: baseBytes,
+    pages: [{
+      anns: [
+        { type: 'freehand', points: [[10, 20], [30, 40], [50, 30]], color: '#d32f2f', lineWidth: 2 },
+        { type: 'measure', measureKind: 'measureAngle', points: [[100, 100], [50, 100], [50, 150]], text: '角度 90.0°' },
+        { type: 'measure', measureKind: 'measureRadius', points: [[200, 200], [250, 200]], text: '半徑 50 pt' }
+      ]
+    }]
+  });
+  const extraTail = Buffer.from(rExtra.bytes.slice(baseBytes.length)).toString('latin1');
+  check('增量儲存正確輸出 /Ink、/PolyLine、/Circle 物件',
+    extraTail.includes('/Subtype /Ink') && extraTail.includes('/InkList [[10 20 30 40 50 30]]') &&
+    extraTail.includes('/Subtype /PolyLine') && extraTail.includes('/Subtype /Circle'));
 
   console.log(`\nincremental-save-test: ${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

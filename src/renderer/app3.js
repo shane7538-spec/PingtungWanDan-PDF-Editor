@@ -1262,7 +1262,7 @@ Object.assign(v3actions, {
 
   v3VerifySig: async () => {
     if (!B.needDoc()) return;
-    const srcBytes = (B.sources && B.sources[0]) ? Array.from(B.sources[0].bytes) : await outputBytes();
+    const srcBytes = (B.sources && B.sources[0]) ? B.sources[0].bytes : await outputBytes();
     const sigRes = await window.api.verifySignatures(srcBytes);
     if (sigRes && sigRes.error) { await B.showModal('簽章驗證面板', '<p>' + esc(sigRes.error) + '</p>'); return; }
     const sigs = (sigRes && sigRes.signatures) || [];

@@ -658,7 +658,7 @@ const v6actions = {
         img.data.set(outRgba);
         ctx.putImageData(img, 0, 0);
         B.pages[i] = { id: pg.id, src: -1, srcIndex: -1, blank: false,
-          imageDataUrl: canvas.toDataURL('image/jpeg', 0.9), w: vs.baseW, h: vs.baseH, rot: 0, anns: pg.anns || [] };
+          imageDataUrl: canvas.toDataURL('image/jpeg', 0.9), w: vs.w, h: vs.h, rot: 0, anns: pg.anns || [] };
       }
     } finally { B.hideProgress(); }
     B.refreshAll(); B.buildAnnotList();

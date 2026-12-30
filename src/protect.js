@@ -23,7 +23,8 @@ async function encryptPdf(bytes, opts) {
 
 async function decryptPdf(bytes, password) {
   const { PDFDocument } = require('@cantoo/pdf-lib');
-  const src = await PDFDocument.load(bytes, { password: password || '' });
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  const src = await PDFDocument.load(u8, { password: password || '' });
   // 真解密：把頁面複製到新文件（內容串流在記憶體中已解密），
   // 避免存檔時加密來源被靜默洗成空白頁（QA B-1）
   const out = await PDFDocument.create();
@@ -31,6 +32,8 @@ async function decryptPdf(bytes, password) {
   copied.forEach(pg => out.addPage(pg));
   try { if (src.getTitle()) out.setTitle(src.getTitle()); } catch (e) { /* ignore */ }
   try { if (src.getAuthor()) out.setAuthor(src.getAuthor()); } catch (e) { /* ignore */ }
+  try { if (src.getSubject()) out.setSubject(src.getSubject()); } catch (e) { /* ignore */ }
+  try { if (src.getKeywords()) out.setKeywords([src.getKeywords()]); } catch (e) { /* ignore */ }
   return out.save();
 }
 

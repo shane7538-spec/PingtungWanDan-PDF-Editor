@@ -755,14 +755,17 @@
     }
     // 形狀/選取工具點一下既有線條=選取（拖曳仍畫新形狀/選文字）
     // #378：wang 用一般選取點 CAD 線沒反應，舊版只有編輯內容工具能選。
-    if ((SHAPE_TOOLS.includes(B.tool) || B.tool === 'select') && B.pickVectorAt) {
+    // 上層已有註解時註解優先，不可讓底層 PDF 向量框搶走選取與縮放控制點。
+    if ((SHAPE_TOOLS.includes(B.tool) || B.tool === 'select') && B.pickVectorAt && !hitAnn(e)) {
       const start = { x:e.clientX, y:e.clientY }, p0 = pdfPoint(e);
       const up = async ev => {
         document.removeEventListener('pointerup',up);
         if (Math.hypot(ev.clientX-start.x,ev.clientY-start.y)>4) return;
+        if (B.tool === 'select' && B.selectedId != null) return;
         try {
           const sh = await B.pickVectorAt(B.current,p0.x,p0.y,B.scale);
           if (sh && !sh.hasClip) {
+            if (B.tool === 'select' && B.selectedId != null) return;
             B.selectVector(B.current,sh);
             if (window.V8Layer) { B.showSide('content');
               await window.V8Layer.buildContentTreePane(B.current);

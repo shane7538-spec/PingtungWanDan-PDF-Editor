@@ -165,6 +165,9 @@
         if (a.eraseRect || a.type === 'redact' || a.type === 'imageedit' || a.type === 'cover') {
           return { ok: false, reason: '頁面包含原文擦除／遮蔽／圖片替換，需完整重寫，請改用一般另存新檔' };
         }
+        if (a.type === 'image' || a.type === 'signature' || a.type === 'attachment' || a.dataUrl) {
+          return { ok: false, reason: '頁面包含圖片／手寫簽名或附件串流，增量儲存不支援內嵌二進位資源，請改用一般另存新檔' };
+        }
       }
     }
     return { ok: true, trailer: trailer };
@@ -272,12 +275,48 @@
         if (a.fill) common.push('/IC ' + hexToRgbStr(a.fill));
         break;
       case 'line': case 'arrow': case 'measure': {
+        if (a.type === 'measure' && a.measureKind === 'measureRadius' && a.points && a.points.length >= 2) {
+          var rc = a.points[0], re = a.points[1];
+          var mr = Math.hypot(re[0] - rc[0], re[1] - rc[1]);
+          common[1] = '/Rect [' + [rc[0] - mr, rc[1] - mr, rc[0] + mr, rc[1] + mr].map(fmt).join(' ') + ']';
+          common.push('/Subtype /Circle', '/C ' + hexToRgbStr(a.color, '#d32f2f'),
+            '/BS << /W ' + fmt(a.lineWidth || 2) + ' >>');
+          if (a.text) common.push('/Contents ' + pdfTextValue(a.text));
+          break;
+        }
+        if (a.type === 'measure' && a.points && a.points.length >= 3) {
+          var mv = [];
+          a.points.forEach(function (pt) { mv.push(fmt(pt[0]), fmt(pt[1])); });
+          common.push('/Subtype ' + (a.closed ? '/Polygon' : '/PolyLine'),
+            '/Vertices [' + mv.join(' ') + ']',
+            '/C ' + hexToRgbStr(a.color, '#d32f2f'), '/BS << /W ' + fmt(a.lineWidth || 2) + ' >>');
+          if (a.text) common.push('/Contents ' + pdfTextValue(a.text));
+          break;
+        }
         var p0 = (a.points && a.points[0]) || [rect[0], rect[1]];
         var p1 = (a.points && a.points[a.points.length - 1]) || [rect[2], rect[3]];
         common.push('/Subtype /Line', '/L [' + [p0[0], p0[1], p1[0], p1[1]].map(fmt).join(' ') + ']',
           '/C ' + hexToRgbStr(a.color, '#d32f2f'), '/BS << /W ' + fmt(a.lineWidth || 2) + ' >>');
         if (a.type === 'arrow') common.push('/LE [/None /OpenArrow]');
         if (a.text) common.push('/Contents ' + pdfTextValue(a.text));
+        break;
+      }
+      case 'polygon': case 'polyline': {
+        var pv = [];
+        (a.points || []).forEach(function (pt) { pv.push(fmt(pt[0]), fmt(pt[1])); });
+        common.push('/Subtype ' + (a.type === 'polygon' ? '/Polygon' : '/PolyLine'),
+          '/Vertices [' + pv.join(' ') + ']',
+          '/C ' + hexToRgbStr(a.color, '#d32f2f'), '/BS << /W ' + fmt(a.lineWidth || 2) + ' >>');
+        if (a.fill) common.push('/IC ' + hexToRgbStr(a.fill));
+        break;
+      }
+      case 'freehand': case 'freehighlight': {
+        var iv = [];
+        (a.points || []).forEach(function (pt) { iv.push(fmt(pt[0]), fmt(pt[1])); });
+        common.push('/Subtype /Ink', '/InkList [[' + iv.join(' ') + ']]',
+          '/C ' + hexToRgbStr(a.color, a.type === 'freehighlight' ? '#ffeb3b' : '#d32f2f'),
+          '/BS << /W ' + fmt(a.lineWidth || (a.type === 'freehighlight' ? 14 : 2)) + ' >>');
+        if (a.type === 'freehighlight' && (a.opacity == null || a.opacity >= 1)) common.push('/CA 0.35');
         break;
       }
       case 'link':

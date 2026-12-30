@@ -71,6 +71,8 @@
         var bpc = numVal(ctx.lookup(obj.dict.get(PDFName.of('BitsPerComponent')))) || 8;
         var hasMask = !!(obj.dict.get(PDFName.of('SMask')) || obj.dict.get(PDFName.of('Mask')) ||
           obj.dict.get(PDFName.of('ImageMask')));
+        var hasDecodeParms = !!obj.dict.get(PDFName.of('DecodeParms'));
+        var hasCustomDecode = !!obj.dict.get(PDFName.of('Decode'));
         var raw = obj.getContents();
         out.push({
           ref: ref,
@@ -84,6 +86,8 @@
           filter: filterNameOf(obj.dict, ctx, PDFName),
           colorSpace: colorSpaceNameOf(obj.dict, ctx, PDFName),
           hasMask: hasMask,
+          hasDecodeParms: hasDecodeParms,
+          hasCustomDecode: hasCustomDecode,
           rawBytes: raw,
           rawLength: raw ? raw.length : 0
         });
@@ -162,11 +166,12 @@
       for (var i = 0; i < imgs.length; i++) {
         var im = imgs[i];
         if (onProgress) onProgress((i + 1) / Math.max(1, imgs.length), i + 1, imgs.length);
-        // 跳過遮罩／透明通道圖片與極小圖示
-        if (im.hasMask || (im.width <= 32 && im.height <= 32)) continue;
-        // 僅處理標準 DCTDecode（JPEG）、FlateDecode 或未壓縮（空 filter）且 8-bit 圖片
+        // 跳過遮罩／透明通道圖片、極小圖示、自訂 Decode 或帶 DecodeParms（如 PNG Predictor）的串流
+        if (im.hasMask || im.hasCustomDecode || (im.width <= 32 && im.height <= 32)) continue;
+        // 僅處理標準 DCTDecode（JPEG）、FlateDecode（無 Predictor）或未壓縮且 8-bit 圖片
         if (im.bitsPerComponent !== 8) continue;
         if (im.filter && im.filter !== '/DCTDecode' && im.filter !== '/FlateDecode') continue;
+        if (im.filter !== '/DCTDecode' && im.hasDecodeParms) continue;
         var tgt = computeTargetDims(im.width, im.height, im.pageW, im.pageH, opts.targetDpi);
         imagesProcessed++;
         var res = null;

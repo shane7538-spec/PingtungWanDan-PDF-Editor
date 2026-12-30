@@ -163,6 +163,37 @@ async function buildSamplePdf() {
   });
   ok(noBloat.imagesShrunk === 0, 'never-bloat guard skips larger recompressed output');
 
+  // 5. /DecodeParms（PNG Predictor）與自訂 /Decode 陣列必須跳過，避免壓壞影像
+  const predDoc = await PDFLib.PDFDocument.create();
+  const predPage = predDoc.addPage([595, 842]);
+  const predCtx = predDoc.context;
+  const predRaw = new Uint8Array(400 * 300 * 3 + 300);
+  const predStream = PDFLib.PDFRawStream.of(predCtx.obj({
+    Type: 'XObject', Subtype: 'Image', Width: 400, Height: 300,
+    ColorSpace: 'DeviceRGB', BitsPerComponent: 8, Filter: 'FlateDecode',
+    DecodeParms: predCtx.obj({ Predictor: 12, Colors: 3, BitsPerComponent: 8, Columns: 400 }),
+    Length: predRaw.length
+  }), predRaw);
+  const decStream = PDFLib.PDFRawStream.of(predCtx.obj({
+    Type: 'XObject', Subtype: 'Image', Width: 400, Height: 300,
+    ColorSpace: 'DeviceRGB', BitsPerComponent: 8, Filter: 'DCTDecode',
+    Decode: [1, 0, 1, 0, 1, 0],
+    Length: 5000
+  }), makeFakeJpeg(5000));
+  const predRef = predCtx.register(predStream);
+  const decRef = predCtx.register(decStream);
+  predPage.node.set(PDFLib.PDFName.of('Resources'), predCtx.obj({
+    XObject: predCtx.obj({ ImPred: predRef, ImDec: decRef })
+  }));
+  const predBytes = await predDoc.save({ useObjectStreams: false });
+  let predCalls = 0;
+  await OptimizeCore.optimizePdf({
+    PDFLib, pdfBytes: predBytes,
+    opts: { recompressImages: true, targetDpi: 72, jpegQuality: 0.7 },
+    recompressImage: async () => { predCalls++; return { jpegBytes: makeFakeJpeg(100), width: 100, height: 75 }; }
+  });
+  ok(predCalls === 0, 'images with /DecodeParms (PNG Predictor) or custom /Decode are skipped safely');
+
   console.log(`optimize-pdf-test: ${passed} passed, 0 failed`);
 })().catch(err => {
   console.error(err);
