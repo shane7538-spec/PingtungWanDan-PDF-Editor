@@ -59,6 +59,43 @@ lines.push('第 ' + r.page + ' 頁【' + (label[r.type] || r.type || '差異') +
 });
 return lines.join('\n');
 }
+/* 視覺像素比對：紅＝僅原檔（刪除）、藍＝僅新檔（新增）、紫＝雙方皆改、淡灰＝未變更 */
+function computeVisualDiff(rgbaA, rgbaB, width, height, opts) {
+opts = opts || {};
+var w = Math.max(0, width | 0), h = Math.max(0, height | 0);
+var totalPixels = w * h;
+var out = new Uint8ClampedArray(totalPixels * 4);
+if (!totalPixels) return { diffPixels: 0, totalPixels: 0, diffPercent: 0, diffRgba: out };
+var threshold = opts.threshold != null ? Math.max(1, Number(opts.threshold)) : 24;
+var fade = opts.fade != null ? Number(opts.fade) : 0.32;
+var diffPixels = 0;
+for (var p = 0; p < totalPixels; p++) {
+var i = p * 4;
+var rA = rgbaA ? rgbaA[i] : 255, gA = rgbaA ? rgbaA[i + 1] : 255, bA = rgbaA ? rgbaA[i + 2] : 255;
+var rB = rgbaB ? rgbaB[i] : 255, gB = rgbaB ? rgbaB[i + 1] : 255, bB = rgbaB ? rgbaB[i + 2] : 255;
+var d = Math.max(Math.abs(rA - rB), Math.abs(gA - gB), Math.abs(bA - bB));
+if (d <= threshold) {
+var lum = Math.round((0.299 * rA + 0.587 * gA + 0.114 * bA) * fade + 255 * (1 - fade));
+out[i] = lum; out[i + 1] = lum; out[i + 2] = lum; out[i + 3] = 255;
+} else {
+diffPixels++;
+var lumA = 0.299 * rA + 0.587 * gA + 0.114 * bA;
+var lumB = 0.299 * rB + 0.587 * gB + 0.114 * bB;
+if (lumA + 18 < lumB) {
+// 原檔較深（原檔有內容、新檔變淺／移除）→ 紅色
+out[i] = 225; out[i + 1] = 45; out[i + 2] = 57; out[i + 3] = 255;
+} else if (lumB + 18 < lumA) {
+// 新檔較深（新檔新增內容）→ 藍色
+out[i] = 37; out[i + 1] = 99; out[i + 2] = 235; out[i + 3] = 255;
+} else {
+// 兩者亮度相近但色相／內容改變 → 紫色
+out[i] = 168; out[i + 1] = 40; out[i + 2] = 210; out[i + 3] = 255;
+}
+}
+}
+var diffPercent = Math.round((diffPixels / totalPixels) * 10000) / 100;
+return { diffPixels: diffPixels, totalPixels: totalPixels, diffPercent: diffPercent, diffRgba: out };
+}
 
 /* ---------- 進階搜尋 ---------- */
 function findMatches(text, query, opts) {
@@ -518,6 +555,7 @@ function parsePageRange(str, total) {
 
 var api = {
 diffLines: diffLines, compareDocuments: compareDocuments, diffReportText: diffReportText,
+computeVisualDiff: computeVisualDiff,
 findMatches: findMatches, detectFormCandidates: detectFormCandidates,
 measureDistance: measureDistance, measureArea: measureArea,
 itemsToRows: itemsToRows, rowsToCsv: rowsToCsv,
