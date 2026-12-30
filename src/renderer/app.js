@@ -7038,32 +7038,113 @@ const actions = {
   saveAs: () => saveAs(null),
   saveOptimized: async () => {
     if (!needDoc()) return;
-    /* #139：舊版先默默產生兩份 PDF 才跳窗，大文件要等很久，
-       期間畫面毫無反應，看起來像按鈕壞掉（工具列與檔案選單
-       兩入口共用此 handler，故一起無反應）。改為點擊立即
-       顯示進度、先讓畫面畫出來再產生，失敗也跳窗講明。 */
+    /* #139 防重複點擊；進階最佳化：圖片降取樣／JPEG 重壓縮／灰階／移除縮圖與中繼資料 */
     if (saveOptimizedRunning) { status('最佳化另存處理中，請稍候…'); return; }
     saveOptimizedRunning = true;
-    status('最佳化另存：產生中…');
-    showProgress('最佳化另存');
-    setProgress(0.05, '產生一般版以比較大小…');
     try {
-      await new Promise(r => setTimeout(r, 30)); /* 先繪出進度再吃 CPU */
+      const optOk = await showModal('進階最佳化另存',
+        '<div class="row"><label><input id="opt-objstm" type="checkbox" checked> 物件串流壓縮（減少結構冗餘）</label></div>' +
+        '<div class="row"><label><input id="opt-reimg" type="checkbox" checked> 圖片降取樣與重新壓縮</label></div>' +
+        '<div class="row"><label>目標解析度</label><select id="opt-dpi">' +
+          '<option value="72">72 DPI（最小檔體）</option><option value="96">96 DPI（網頁閱讀）</option>' +
+          '<option value="150" selected>150 DPI（均衡推薦）</option><option value="200">200 DPI（清晰）</option>' +
+          '<option value="300">300 DPI（印刷級）</option></select></div>' +
+        '<div class="row"><label>JPEG 品質</label><input id="opt-qual" type="number" min="30" max="95" step="5" value="75"><span>%</span></div>' +
+        '<div class="row"><label><input id="opt-gray" type="checkbox"> 圖片轉灰階（省墨／再縮小）</label></div>' +
+        '<div class="row"><label><input id="opt-thumb" type="checkbox" checked> 移除內嵌頁面縮圖</label></div>' +
+        '<div class="row"><label><input id="opt-meta" type="checkbox"> 移除文件中繼資料（標題／作者／XMP）</label></div>');
+      if (!optOk) { status('最佳化另存已取消'); return; }
+      const useObjStm = $('#opt-objstm').checked;
+      const recompressImages = $('#opt-reimg').checked;
+      const targetDpi = parseInt($('#opt-dpi').value, 10) || 150;
+      const jpegQuality = Math.max(0.3, Math.min(0.95, (parseInt($('#opt-qual').value, 10) || 75) / 100));
+      const grayscale = $('#opt-gray').checked;
+      const stripThumbnails = $('#opt-thumb').checked;
+      const stripMetadata = $('#opt-meta').checked;
+
+      status('最佳化另存：產生中…');
+      showProgress('最佳化另存');
+      setProgress(0.08, '組裝文件內容…');
+      await new Promise(r => setTimeout(r, 30));
       const normal = await buildOutput(null);
       if (progressCancelled) { status('最佳化另存已取消'); return; }
-      setProgress(0.55, '產生最佳化版…');
-      status('最佳化另存：產生最佳化版…');
+
+      const canvasRecompress = async (info) => {
+        let srcCanvas = null;
+        if (info.filter === '/DCTDecode') {
+          const blob = new Blob([info.rawBytes], { type: 'image/jpeg' });
+          const url = URL.createObjectURL(blob);
+          try {
+            const img = await loadImage(url);
+            srcCanvas = document.createElement('canvas');
+            srcCanvas.width = img.naturalWidth || info.width;
+            srcCanvas.height = img.naturalHeight || info.height;
+            srcCanvas.getContext('2d').drawImage(img, 0, 0);
+          } finally { URL.revokeObjectURL(url); }
+        } else {
+          const decoded = info.filter === '/FlateDecode'
+            ? PDFLib.decodePDFRawStream(info.stream).decode()
+            : info.rawBytes;
+          const pixels = info.width * info.height;
+          const isRgb = info.colorSpace === '/DeviceRGB' && decoded.length >= pixels * 3;
+          const isGray = info.colorSpace === '/DeviceGray' && decoded.length >= pixels;
+          if (!isRgb && !isGray) return null;
+          srcCanvas = document.createElement('canvas');
+          srcCanvas.width = info.width; srcCanvas.height = info.height;
+          const sctx = srcCanvas.getContext('2d');
+          const id = sctx.createImageData(info.width, info.height);
+          for (let p = 0; p < pixels; p++) {
+            const o = p * 4;
+            if (isRgb) { id.data[o] = decoded[p * 3]; id.data[o + 1] = decoded[p * 3 + 1]; id.data[o + 2] = decoded[p * 3 + 2]; }
+            else { const g = decoded[p]; id.data[o] = g; id.data[o + 1] = g; id.data[o + 2] = g; }
+            id.data[o + 3] = 255;
+          }
+          sctx.putImageData(id, 0, 0);
+        }
+        const dst = document.createElement('canvas');
+        dst.width = info.targetW; dst.height = info.targetH;
+        const dctx = dst.getContext('2d');
+        dctx.drawImage(srcCanvas, 0, 0, info.targetW, info.targetH);
+        if (info.grayscale) {
+          const id = dctx.getImageData(0, 0, dst.width, dst.height);
+          for (let i = 0; i < id.data.length; i += 4) {
+            const y = Math.round(0.299 * id.data[i] + 0.587 * id.data[i + 1] + 0.114 * id.data[i + 2]);
+            id.data[i] = y; id.data[i + 1] = y; id.data[i + 2] = y;
+          }
+          dctx.putImageData(id, 0, 0);
+        }
+        const jpegBlob = await new Promise(resolve => dst.toBlob(resolve, 'image/jpeg', info.quality));
+        if (!jpegBlob) return null;
+        return { jpegBytes: new Uint8Array(await jpegBlob.arrayBuffer()), width: dst.width, height: dst.height, isGrayscale: false };
+      };
+
+      setProgress(0.45, '最佳化圖片與結構…');
       await new Promise(r => setTimeout(r, 30));
-      const optimized = await buildOutput(null, { optimize: true });
+      let optRes;
+      if (window.OptimizeCore) {
+        optRes = await window.OptimizeCore.optimizePdf({
+          PDFLib, pdfBytes: normal,
+          opts: { useObjectStreams: useObjStm, recompressImages, targetDpi, jpegQuality, grayscale, stripMetadata, stripThumbnails },
+          recompressImage: canvasRecompress,
+          onProgress: (ratio, done, tot) => setProgress(0.45 + ratio * 0.45, '重壓縮圖片 ' + done + '/' + tot + '…')
+        });
+      } else {
+        const fallbackBytes = await buildOutput(null, { optimize: true });
+        optRes = { bytes: fallbackBytes, beforeBytes: normal.length, afterBytes: fallbackBytes.length,
+          savedBytes: Math.max(0, normal.length - fallbackBytes.length),
+          savedPercent: normal.length ? Math.round(Math.max(0, normal.length - fallbackBytes.length) / normal.length * 1000) / 10 : 0,
+          imagesShrunk: 0, thumbsRemoved: 0 };
+      }
       if (progressCancelled) { status('最佳化另存已取消'); return; }
       setProgress(1, '產生完成');
       hideProgress();
-      const kb = b => (b.length / 1024).toFixed(0) + ' KB';
+      const kb = n => (n / 1024).toFixed(1) + ' KB';
       const ok = await showModal('最佳化另存',
-        '<p>一般另存：' + kb(normal) + '<br>最佳化後：' + kb(optimized) + '</p>' +
-        '<p class="hint">最佳化使用物件串流壓縮並移除冗餘。按確定儲存最佳化版。</p>');
+        '<p>一般另存：' + kb(optRes.beforeBytes) + '<br>最佳化後：' + kb(optRes.afterBytes) +
+        '（節省 ' + optRes.savedPercent + '%）</p>' +
+        '<p class="hint">圖片重壓縮 ' + optRes.imagesShrunk + ' 張、移除縮圖 ' + optRes.thumbsRemoved + ' 張。按確定儲存最佳化版。</p>');
       if (!ok) { status('最佳化另存已取消'); return; }
-      const saved = await window.api.savePdf(optimized, defaultSaveName('-最佳化'));
+      const saved = await window.api.savePdf(optRes.bytes, defaultSaveName('-最佳化'));
       status(saved ? '已儲存：' + saved : '已取消');
     } catch (err) {
       console.error(err);
