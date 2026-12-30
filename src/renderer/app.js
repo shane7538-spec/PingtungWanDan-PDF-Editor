@@ -7078,6 +7078,37 @@ const actions = {
     }
   },
   optimizeInfo: () => actions.saveOptimized(),
+  saveIncremental: async () => {
+    if (!needDoc()) return;
+    if (!window.IncrementalSaveCore) { status('增量儲存元件未載入'); return; }
+    const chk = window.IncrementalSaveCore.canIncrementalSave({
+      sources, pages, origPageCount: sources[0] ? sources[0].pageCount : null
+    });
+    if (!chk.ok) {
+      const goFull = await showModal('無法使用增量儲存',
+        '<p>' + esc(chk.reason) + '</p>' +
+        '<p class="hint">按確定改用一般「另存新檔」。</p>');
+      if (goFull) return saveAs(null);
+      return;
+    }
+    status('增量儲存：產生增量更新中…');
+    try {
+      const res = await window.IncrementalSaveCore.buildIncrementalPdf({
+        PDFLib, origBytes: sources[0].bytes, pages, metadata
+      });
+      const kb = n => (n / 1024).toFixed(1) + ' KB';
+      const ok = await showModal('增量儲存',
+        '<p>原始檔案：' + kb(res.origSize) + '<br>附加增量：+' + kb(res.addedBytes) +
+        '（' + res.objectsWritten + ' 個物件）<br>總大小：' + kb(res.bytes.length) + '</p>' +
+        '<p class="hint">原檔原始位元組完全保留（既有數位簽章摘要不受破壞），僅於檔尾附加新增註解與中繼資料。</p>');
+      if (!ok) { status('增量儲存已取消'); return; }
+      const saved = await window.api.savePdf(res.bytes, defaultSaveName('-增量'));
+      status(saved ? '已增量儲存：' + saved : '已取消');
+    } catch (err) {
+      console.error(err);
+      status('增量儲存失敗：' + ((err && err.message) || err));
+    }
+  },
   print: () => { disarmDrawingTool(); return printDoc(); },
   props: async () => {
     if (!needDoc()) return;
