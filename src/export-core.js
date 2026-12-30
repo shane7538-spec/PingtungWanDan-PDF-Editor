@@ -710,9 +710,33 @@
         if (ann.closed && mp.length > 2) {
           page.drawLine({ start: { x: mp[mp.length - 1][0], y: mp[mp.length - 1][1] }, end: { x: mp[0][0], y: mp[0][1] }, thickness: lw, color: color, opacity: op });
         }
+        if (ann.measureKind === 'measureRadius' && mp.length >= 2) {
+          var mr = Math.hypot(mp[1][0] - mp[0][0], mp[1][1] - mp[0][1]);
+          if (mr > 0.5) {
+            page.drawCircle({ x: mp[0][0], y: mp[0][1], size: mr, borderColor: color, borderWidth: Math.max(0.8, lw * 0.8), borderOpacity: op * 0.85 });
+          }
+        } else if (ann.measureKind === 'measureAngle' && mp.length >= 3) {
+          var vx = mp[1][0], vy = mp[1][1];
+          var a1 = Math.atan2(mp[0][1] - vy, mp[0][0] - vx);
+          var a2 = Math.atan2(mp[2][1] - vy, mp[2][0] - vx);
+          var diff = a2 - a1;
+          while (diff > Math.PI) diff -= 2 * Math.PI;
+          while (diff < -Math.PI) diff += 2 * Math.PI;
+          var armMin = Math.min(Math.hypot(mp[0][0] - vx, mp[0][1] - vy), Math.hypot(mp[2][0] - vx, mp[2][1] - vy));
+          var arcR = Math.max(8, Math.min(28, armMin * 0.35));
+          var steps = 16;
+          for (var si = 0; si < steps; si++) {
+            var t0 = a1 + diff * (si / steps), t1 = a1 + diff * ((si + 1) / steps);
+            page.drawLine({
+              start: { x: vx + Math.cos(t0) * arcR, y: vy + Math.sin(t0) * arcR },
+              end: { x: vx + Math.cos(t1) * arcR, y: vy + Math.sin(t1) * arcR },
+              thickness: Math.max(0.8, lw * 0.8), color: color, opacity: op
+            });
+          }
+        }
         if (ann.text && mp.length) {
-          var lx2 = mp.reduce(function (s, q) { return s + q[0]; }, 0) / mp.length;
-          var ly2 = mp.reduce(function (s, q) { return s + q[1]; }, 0) / mp.length;
+          var lx2 = ann.measureKind === 'measureAngle' && mp.length >= 2 ? mp[1][0] : mp.reduce(function (s, q) { return s + q[0]; }, 0) / mp.length;
+          var ly2 = ann.measureKind === 'measureAngle' && mp.length >= 2 ? mp[1][1] : mp.reduce(function (s, q) { return s + q[1]; }, 0) / mp.length;
           page.drawRectangle({ x: lx2 - 4, y: ly2 - 4, width: font.widthOfTextAtSize(ann.text, 11) + 8, height: 18, color: PDFLib.rgb(1, 1, 1), opacity: 0.85 });
           page.drawText(ann.text, { x: lx2, y: ly2, size: 11, font: font, color: color });
         }

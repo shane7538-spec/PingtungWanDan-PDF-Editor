@@ -504,6 +504,51 @@ function splitRangesByBlanks(totalPages, blankIndices) {
   return segments;
 }
 
+/* ---------- 頁面重新著色（省墨黑白／灰階／暖黃護眼／夜間反色／自訂前後景色） ---------- */
+function parseHexRgb(hex, fallback) {
+  var m = String(hex || '').trim().match(/^#?([0-9a-f]{6})$/i);
+  if (!m) return fallback || [0, 0, 0];
+  var v = parseInt(m[1], 16);
+  return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+}
+function recolorRgba(rgba, width, height, mode, opts) {
+  opts = opts || {};
+  var len = Math.min(rgba ? rgba.length : 0, Math.max(0, (width | 0) * (height | 0) * 4));
+  var out = new Uint8ClampedArray(len);
+  var thr = opts.threshold != null ? Number(opts.threshold) : 185;
+  var fg = parseHexRgb(opts.fg, [17, 17, 17]);
+  var bg = parseHexRgb(opts.bg, [253, 246, 227]);
+  for (var i = 0; i < len; i += 4) {
+    var r = rgba[i], g = rgba[i + 1], b = rgba[i + 2], a = rgba[i + 3];
+    var y = 0.299 * r + 0.587 * g + 0.114 * b;
+    var nr = r, ng = g, nb = b;
+    if (mode === 'bw-ink') {
+      // 高對比省墨：淡背景歸純白，深色字壓純黑，中間保留 18 灰階平滑過渡
+      var band = 18;
+      var t = y <= thr - band ? 0 : y >= thr + band ? 1 : (y - (thr - band)) / (2 * band);
+      var v = Math.round(t * 255);
+      nr = v; ng = v; nb = v;
+    } else if (mode === 'grayscale') {
+      var gv = Math.round(y);
+      nr = gv; ng = gv; nb = gv;
+    } else if (mode === 'invert') {
+      nr = 255 - r; ng = 255 - g; nb = 255 - b;
+    } else if (mode === 'sepia') {
+      var ts = y / 255;
+      nr = Math.round(42 + (248 - 42) * ts);
+      ng = Math.round(32 + (239 - 32) * ts);
+      nb = Math.round(22 + (216 - 22) * ts);
+    } else if (mode === 'custom') {
+      var tc = y / 255;
+      nr = Math.round(fg[0] + (bg[0] - fg[0]) * tc);
+      ng = Math.round(fg[1] + (bg[1] - fg[1]) * tc);
+      nb = Math.round(fg[2] + (bg[2] - fg[2]) * tc);
+    }
+    out[i] = nr; out[i + 1] = ng; out[i + 2] = nb; out[i + 3] = a;
+  }
+  return out;
+}
+
 /* ---------- 工作階段 ----------
    session: {name, savedAt, docs:[{name,path,page,scale}], active} */
 function sessionSerialize(name, docs, active) {
@@ -571,6 +616,7 @@ var api = {
   bmEveryNPages: bmEveryNPages, bmFromHeadingLines: bmFromHeadingLines,
   pageDuplicate: pageDuplicate, pageReverse: pageReverse, pageSwap: pageSwap,
   interleavePages: interleavePages, isBlankPageRgba: isBlankPageRgba, splitRangesByBlanks: splitRangesByBlanks,
+  recolorRgba: recolorRgba, parseHexRgb: parseHexRgb,
   hashText: hashText, findDuplicatePages: findDuplicatePages, PAGE_SIZES: PAGE_SIZES, resizePlan: resizePlan,
   sessionSerialize: sessionSerialize, sessionValidate: sessionValidate,
   annotSummary: annotSummary, esc: esc

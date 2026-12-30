@@ -2279,10 +2279,36 @@ function drawAnn(ctx, a) {
     case 'measure': {
       for (let i = 1; i < a.points.length; i++) lineSeg(a.points[i - 1], a.points[i]);
       if (a.closed && a.points.length > 2) lineSeg(a.points[a.points.length - 1], a.points[0]);
+      if (a.measureKind === 'measureRadius' && a.points.length >= 2) {
+        const vc = pdfToView(a.points[0][0], a.points[0][1]);
+        const ve = pdfToView(a.points[1][0], a.points[1][1]);
+        const vr = Math.hypot(ve[0] - vc[0], ve[1] - vc[1]);
+        if (vr > 1) {
+          ctx.save(); ctx.setLineDash([5, 4]);
+          ctx.beginPath(); ctx.arc(vc[0], vc[1], vr, 0, Math.PI * 2); ctx.stroke();
+          ctx.restore();
+        }
+      } else if (a.measureKind === 'measureAngle' && a.points.length >= 3) {
+        const vp0 = pdfToView(a.points[0][0], a.points[0][1]);
+        const vv = pdfToView(a.points[1][0], a.points[1][1]);
+        const vp2 = pdfToView(a.points[2][0], a.points[2][1]);
+        const a1 = Math.atan2(vp0[1] - vv[1], vp0[0] - vv[0]);
+        const a2 = Math.atan2(vp2[1] - vv[1], vp2[0] - vv[0]);
+        let diff = a2 - a1;
+        while (diff > Math.PI) diff -= 2 * Math.PI;
+        while (diff < -Math.PI) diff += 2 * Math.PI;
+        const armMin = Math.min(Math.hypot(vp0[0] - vv[0], vp0[1] - vv[1]), Math.hypot(vp2[0] - vv[0], vp2[1] - vv[1]));
+        const arcR = Math.max(10, Math.min(34, armMin * 0.35));
+        ctx.beginPath();
+        ctx.arc(vv[0], vv[1], arcR, a1, a1 + diff, diff < 0);
+        ctx.stroke();
+      }
       a.points.forEach(p => { const v = pdfToView(p[0], p[1]); ctx.beginPath(); ctx.arc(v[0], v[1], 3, 0, 7); ctx.fill(); });
       if (a.text) {
-        const lx = a.points.reduce((s, q) => s + q[0], 0) / a.points.length;
-        const ly = a.points.reduce((s, q) => s + q[1], 0) / a.points.length;
+        const lx = a.measureKind === 'measureAngle' && a.points.length >= 2
+          ? a.points[1][0] : a.points.reduce((s, q) => s + q[0], 0) / a.points.length;
+        const ly = a.measureKind === 'measureAngle' && a.points.length >= 2
+          ? a.points[1][1] : a.points.reduce((s, q) => s + q[1], 0) / a.points.length;
         textAt(a.text, lx, ly + 14, 11, a.color || '#c62828', 0, { bg: '#ffffff' });
       }
       break;
@@ -4320,8 +4346,16 @@ async function editTextAt(px, py, pageIdx, ctx) {
 
 function measureLabel(kind, points) {
   const dec = store.prefs && store.prefs.measureDecimals != null ? store.prefs.measureDecimals : 1;
+  if (kind === 'measureAngle') {
+    if (points.length < 3) return '角度 0°';
+    return '角度 ' + Core2.measureAngle(points[0], points[1], points[2]).toFixed(dec) + '°';
+  }
   if (measureScale) { // 已校正比例尺：以校正單位為準
     const unit = measureScale.unit;
+    if (kind === 'measureRadius') {
+      const m = Core2.measureRadius(points[0], points[1], measureScale.unitPerPt);
+      return '半徑 ' + m.radius.toFixed(dec) + ' / 直徑 ' + m.diameter.toFixed(dec) + ' ' + unit;
+    }
     if (kind === 'measureArea')
       return '面積 ' + Core2.measureArea(points, measureScale.unitPerPt).toFixed(dec) + ' ' + unit + '²';
     return (kind === 'measurePerim' ? '周長 ' : '距離 ') +
@@ -4329,13 +4363,19 @@ function measureLabel(kind, points) {
   }
   const unit = (store.prefs && (store.prefs.measureUnit || store.prefs.units)) || 'pt'; // #64 units 與 measureUnit 同步
   const conv = window.V8Core.measureConvert;
+  if (kind === 'measureRadius') {
+    const m = Core2.measureRadius(points[0], points[1], 1);
+    return '半徑 ' + conv(m.radius, unit, dec, false) + ' / 直徑 ' + conv(m.diameter, unit, dec, false) + ' ' + unit;
+  }
   if (kind === 'measureArea')
     return '面積 ' + conv(Core2.measureArea(points, 1), unit, dec, true) + ' ' + unit + '²';
   return (kind === 'measurePerim' ? '周長 ' : '距離 ') +
     conv(Core2.measureDistance(points, 1), unit, dec, false) + ' ' + unit;
 }
 async function finishPoly() {
-  if (!polyPoints || polyPoints.points.length < 2) { polyPoints = null; draftAnn = null; drawOverlay(); return; }
+  if (!polyPoints) { draftAnn = null; drawOverlay(); return; }
+  const minPts = polyPoints.kind === 'measureAngle' ? 3 : 2;
+  if (polyPoints.points.length < minPts) { polyPoints = null; draftAnn = null; drawOverlay(); return; }
   const { kind, points } = polyPoints;
   polyPoints = null; draftAnn = null;
   const o = opts();
@@ -4348,7 +4388,8 @@ async function finishPoly() {
     const label = measureLabel(kind, points);
     const ok = await showModal('測量結果', '<p style="font-size:16px">' + esc(label) + '</p>' +
       '<p class="hint">按確定把測量標記留在頁面上（另存時一併寫入），取消則不留。</p>');
-    if (ok) addAnn({ type: 'measure', points, closed: kind !== 'measureDist', text: label, color: o.color, lineWidth: o.lineWidth });
+    if (ok) addAnn({ type: 'measure', measureKind: kind, points,
+      closed: kind === 'measureArea' || kind === 'measurePerim', text: label, color: o.color, lineWidth: o.lineWidth });
     else drawOverlay();
   }
 }
@@ -4392,14 +4433,24 @@ function bindOverlay() {
         '：拖曳移動，拉四角/四邊控制點調整大小（Shift+角點等比例）');
       return;
     }
-    if (['polygon', 'polyline', 'measureDist', 'measurePerim', 'measureArea'].includes(tool)) {
+    if (['polygon', 'polyline', 'measureDist', 'measurePerim', 'measureArea', 'measureAngle', 'measureRadius'].includes(tool)) {
       if (!polyPoints) polyPoints = { kind: tool, points: [] };
       polyPoints.points.push([px, py]);
-      draftAnn = { type: tool.startsWith('measure') ? 'measure' : tool, points: polyPoints.points,
+      draftAnn = { type: tool.startsWith('measure') ? 'measure' : tool, measureKind: tool,
+        points: polyPoints.points,
         closed: tool === 'measureArea' || tool === 'measurePerim' || tool === 'polygon',
         color: o.color, lineWidth: o.lineWidth };
       drawOverlay();
-      status('已加 ' + polyPoints.points.length + ' 點，雙擊或按 Enter 完成');
+      if ((tool === 'measureRadius' && polyPoints.points.length >= 2) ||
+          (tool === 'measureAngle' && polyPoints.points.length >= 3)) {
+        await finishPoly();
+      } else if (tool === 'measureAngle') {
+        status('角度測量：已點 ' + polyPoints.points.length + ' / 3 點（依序：起點 → 頂點 → 終點）');
+      } else if (tool === 'measureRadius') {
+        status('半徑測量：已點圓心，請再點圓周上一點');
+      } else {
+        status('已加 ' + polyPoints.points.length + ' 點，雙擊或按 Enter 完成');
+      }
       return;
     }
     switch (tool) {
@@ -5456,6 +5507,7 @@ const TOOL_LABEL = { select: '選取工具', editannot: '編輯註解工具（�
   stamp: '蓋章', placeholder: '簽名提示框', attachann: '附件註解', link: '連結（拖曳框選）', redact: '標記遮蔽（拖曳框選）',
   snapshot: '快照（拖曳框選）', loupe: '放大鏡（滑鼠移到頁面上放大）', crop: '裁切（拖曳框選）', measureDist: '測量距離（點兩點，雙擊完成）',
   measurePerim: '測量周長（逐點點擊）', measureArea: '測量面積（逐點點擊）',
+  measureAngle: '測量角度（依序點起點、頂點、終點）', measureRadius: '測量半徑與直徑（先點圓心再點圓周）',
   fieldText: '建立文字欄位（拖曳）', fieldCheck: '建立勾選框（拖曳）', fieldDropdown: '建立下拉選單（拖曳）',
   fieldRadio: '建立單選鈕（拖曳）', fieldButton: '建立按鈕（拖曳）', fieldList: '建立清單方塊（拖曳）', fieldSignature: '建立簽名欄位（拖曳）',
   proofInsert: '校對：插入文字（點插入位置）', proofReplace: '校對：取代文字（拖曳框選原文）', proofDelete: '校對：刪除文字（拖曳框選）', proofCorrect: '校對：修正文字（拖曳框選）', freehighlight: '自由螢光（自由拖曳塗抹）' };

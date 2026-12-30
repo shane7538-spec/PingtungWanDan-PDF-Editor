@@ -620,6 +620,50 @@ const v6actions = {
       } finally { B.hideProgress(); }
     }
   },
+  v6Recolor: async () => {
+    if (!B.needDoc()) return;
+    const ok = await B.showModal('頁面重新著色',
+      '<div class="row"><label>著色模式</label><select id="v6-rc-mode">' +
+        '<option value="bw-ink" selected>高對比黑白省墨（去灰底）</option>' +
+        '<option value="grayscale">純灰階</option>' +
+        '<option value="sepia">暖黃護眼紙張</option>' +
+        '<option value="invert">夜間反色（深底白字）</option>' +
+        '<option value="custom">自訂前景與背景色</option>' +
+      '</select></div>' +
+      '<div class="row"><label>自訂前景色</label><input id="v6-rc-fg" type="color" value="#111111">' +
+      '<label>自訂背景色</label><input id="v6-rc-bg" type="color" value="#fdf6e3"></div>' +
+      '<div class="row"><label>解析度 dpi</label><select id="v6-rc-dpi">' +
+        '<option value="150">150</option><option value="200" selected>200</option><option value="300">300</option>' +
+      '</select></div>' +
+      '<div class="row"><label>套用範圍</label><input id="v6-rc-range" type="text" value="1-' + B.pages.length + '"></div>' +
+      '<p class="hint">以光柵方式重新映射頁面色彩（註解保留在上方，可按 Ctrl+Z 復原；若需搜尋文字可再 OCR）。</p>');
+    if (!ok) return;
+    const mode = $('#v6-rc-mode').value;
+    const fg = $('#v6-rc-fg').value;
+    const bg = $('#v6-rc-bg').value;
+    const dpi = parseInt($('#v6-rc-dpi').value, 10) || 200;
+    const idx = rangeOf($('#v6-rc-range').value);
+    if (!idx.length) { B.status('範圍沒有頁面'); return; }
+    B.pushHistory();
+    B.showProgress('重新著色中…');
+    try {
+      for (let k = 0; k < idx.length; k++) {
+        const i = idx[k];
+        B.setProgress((k + 1) / idx.length, '處理第 ' + (i + 1) + ' 頁（' + (k + 1) + '/' + idx.length + '）…');
+        const pg = B.pages[i];
+        const { canvas, vs } = await B.renderPageToCanvas(pg, dpi / 72);
+        const ctx = canvas.getContext('2d');
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const outRgba = V6.recolorRgba(img.data, canvas.width, canvas.height, mode, { fg, bg });
+        img.data.set(outRgba);
+        ctx.putImageData(img, 0, 0);
+        B.pages[i] = { id: pg.id, src: -1, srcIndex: -1, blank: false,
+          imageDataUrl: canvas.toDataURL('image/jpeg', 0.9), w: vs.baseW, h: vs.baseH, rot: 0, anns: pg.anns || [] };
+      }
+    } finally { B.hideProgress(); }
+    B.refreshAll(); B.buildAnnotList();
+    B.status('已重新著色 ' + idx.length + ' 頁（可 Ctrl+Z 復原）');
+  },
   v6AnnotSummary: async () => {
     if (!B.needDoc()) return;
     const ok = await B.showModal('註解摘要文件',

@@ -185,6 +185,27 @@ a += p[0] * q[1] - q[0] * p[1];
 }
 return Math.abs(a / 2) * (scale || 1) * (scale || 1);
 }
+function measureAngle(p1, vertex, p2) {
+if (!p1 || !vertex || !p2) return 0;
+var ax = p1[0] - vertex[0], ay = p1[1] - vertex[1];
+var bx = p2[0] - vertex[0], by = p2[1] - vertex[1];
+var la = Math.hypot(ax, ay), lb = Math.hypot(bx, by);
+if (la === 0 || lb === 0) return 0;
+var cos = (ax * bx + ay * by) / (la * lb);
+if (cos > 1) cos = 1;
+if (cos < -1) cos = -1;
+return Math.acos(cos) * 180 / Math.PI;
+}
+function measureRadius(center, edgePt, scale) {
+if (!center || !edgePt) return { radius: 0, diameter: 0, circumference: 0, area: 0 };
+var r = Math.hypot(edgePt[0] - center[0], edgePt[1] - center[1]) * (scale || 1);
+return {
+radius: r,
+diameter: r * 2,
+circumference: 2 * Math.PI * r,
+area: Math.PI * r * r
+};
+}
 
 /* ---------- 表格文字擷取（CSV/Excel 用）：依 y 分行、x 排序、間距分欄 ---------- */
 function itemsToRows(items) {
@@ -558,6 +579,7 @@ diffLines: diffLines, compareDocuments: compareDocuments, diffReportText: diffRe
 computeVisualDiff: computeVisualDiff,
 findMatches: findMatches, detectFormCandidates: detectFormCandidates,
 measureDistance: measureDistance, measureArea: measureArea,
+measureAngle: measureAngle, measureRadius: measureRadius,
 itemsToRows: itemsToRows, rowsToCsv: rowsToCsv,
 buildDocx: buildDocx, buildXlsx: buildXlsx, buildPptx: buildPptx, pagesToHtml: pagesToHtml,
 formDataToXfdf: formDataToXfdf, parseXfdf: parseXfdf, annotationsToXfdf: annotationsToXfdf,
