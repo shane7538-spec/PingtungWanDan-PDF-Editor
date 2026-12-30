@@ -230,32 +230,28 @@ fn tokenize_content(content: &str) -> Vec<String> {
     toks
 }
 
-fn ctm_scale(m: [f64; 6]) -> f64 {
-    let sx = m[0].hypot(m[1]);
-    let sy = m[2].hypot(m[3]);
-    let sc = (sx + sy) / 2.0;
-    if sc > 1e-9 { sc } else { 1.0 }
+// #406 CTM 線寬縮放與逆矩陣（與 JS v8-core 同規格）
+fn ctm_scale_factor(m: [f64; 6]) -> f64 {
+    let sx = (m[0] * m[0] + m[1] * m[1]).sqrt();
+    let sy = (m[2] * m[2] + m[3] * m[3]).sqrt();
+    let s = (sx * sy).sqrt();
+    if s > 0.0 && s.is_finite() { s } else { sx.max(sy).max(1.0) }
 }
-
-fn is_identity_mat(m: [f64; 6]) -> bool {
-    (m[0] - 1.0).abs() < 1e-6 && m[1].abs() < 1e-6 &&
-    m[2].abs() < 1e-6 && (m[3] - 1.0).abs() < 1e-6 &&
-    m[4].abs() < 1e-6 && m[5].abs() < 1e-6
-}
-
-fn inv_mat(m: [f64; 6]) -> Option<[f64; 6]> {
+fn invert_mat(m: [f64; 6]) -> Option<[f64; 6]> {
     let det = m[0] * m[3] - m[1] * m[2];
-    if det.abs() <= 1e-12 { return None; }
-    Some([
-        m[3] / det,
-        -m[1] / det,
-        -m[2] / det,
-        m[0] / det,
-        (m[2] * m[5] - m[3] * m[4]) / det,
-        (m[1] * m[4] - m[0] * m[5]) / det,
-    ])
+    if det == 0.0 || !det.is_finite() { return None; }
+    Some([m[3] / det, -m[1] / det, -m[2] / det, m[0] / det,
+        (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det])
 }
-
+fn compose_ctm(ctm: [f64; 6], m: [f64; 6]) -> [f64; 6] {
+    // PDF cm：新變換先套用、再套既有 CTM（與 JS mulMat(ctm, m) 一致）
+    [ctm[0] * m[0] + ctm[2] * m[1],
+     ctm[1] * m[0] + ctm[3] * m[1],
+     ctm[0] * m[2] + ctm[2] * m[3],
+     ctm[1] * m[2] + ctm[3] * m[3],
+     ctm[0] * m[4] + ctm[2] * m[5] + ctm[4],
+     ctm[1] * m[4] + ctm[3] * m[5] + ctm[5]]
+}
 fn parse_vector_shapes(content: &str) -> Vec<Shape> {
     let toks = tokenize_content(content);
     let mut shapes = Vec::new();
@@ -280,15 +276,7 @@ fn parse_vector_shapes(content: &str) -> Vec<Shape> {
             "cm" => {
                 let m = take(&mut nums, 6);
                 if m.len() == 6 {
-                    let [a, b, c, d, e, f] = [m[0], m[1], m[2], m[3], m[4], m[5]];
-                    ctm = [
-                        a * ctm[0] + b * ctm[2],
-                        a * ctm[1] + b * ctm[3],
-                        c * ctm[0] + d * ctm[2],
-                        c * ctm[1] + d * ctm[3],
-                        e * ctm[0] + f * ctm[2] + ctm[4],
-                        e * ctm[1] + f * ctm[3] + ctm[5],
-                    ];
+                    ctm = compose_ctm(ctm, [m[0], m[1], m[2], m[3], m[4], m[5]]);
                 }
             }
             "m" | "l" => { let p = take(&mut nums, 2); if p.len() == 2 { path.push(xform(ctm, p[0], p[1])); } }
@@ -320,11 +308,12 @@ fn parse_vector_shapes(content: &str) -> Vec<Shape> {
                         "f" | "F" | "f*" => "fill",
                         _ => "fillStroke",
                     };
-                    let eff_lw = (line_width * ctm_scale(ctm) * 10000.0).round() / 10000.0;
                     shapes.push(Shape {
                         points: path.clone(),
                         closed: closed || matches!(tok.as_str(), "s" | "b" | "b*"),
-                        stroke, fill, line_width: eff_lw, paint: paint.to_string(),
+                        stroke, fill,
+                        line_width: line_width * ctm_scale_factor(ctm),
+                        paint: paint.to_string(),
                     });
                 }
                 path.clear(); closed = false;
@@ -452,13 +441,10 @@ fn modules_json(modules: &[u8]) -> String {
 #[derive(Clone, Debug)]
 struct Seg { op: String, pts: Vec<(f64, f64)> }
 #[derive(Clone, Debug)]
-struct Dash { array: Vec<f64>, phase: f64 }
-#[derive(Clone, Debug)]
 struct PathShape {
-    segments: Vec<Seg>,
-    bbox: [f64; 4],
+    segments: Vec<Seg>, closed: bool,
     stroke: [f64; 3], fill: [f64; 3], line_width: f64,
-    dash: Option<Dash>, cap: i32, join: i32, ctm: [f64; 6],
+    dash: Option<(Vec<f64>, f64)>, cap: f64, join: f64, ctm: [f64; 6],
     paint: String, paint_op: String, start: usize, end: usize,
 }
 fn tokenize_offsets(content: &str) -> Vec<(String, usize, usize)> {
@@ -506,10 +492,11 @@ fn parse_paths(content: &str) -> Vec<PathShape> {
     let mut shapes = Vec::new();
     let mut operands: Vec<(String, usize, usize)> = Vec::new();
     let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut stack: Vec<([f64; 6], [f64; 3], [f64; 3], f64, Option<Dash>, i32, i32)> = Vec::new();
+    let mut stack: Vec<([f64; 6], [f64; 3], [f64; 3], f64, Option<(Vec<f64>, f64)>, f64, f64)> = Vec::new();
     let (mut stroke, mut fill, mut line_width) = ([0.0; 3], [0.0; 3], 1.0);
-    let (mut dash, mut cap, mut join): (Option<Dash>, i32, i32) = (None, 0, 0);
-    let mut path: Option<(Vec<Seg>, usize)> = None;
+    let mut dash: Option<(Vec<f64>, f64)> = None;
+    let (mut cap, mut join) = (0.0f64, 0.0f64);
+    let mut path: Option<(Vec<Seg>, usize, [f64; 6])> = None;
     let xf = |ctm: [f64; 6], x: f64, y: f64| (ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]);
     for (tok, tstart, tend) in &toks {
         if tok.parse::<f64>().is_ok() || tok.starts_with('/') ||
@@ -524,24 +511,15 @@ fn parse_paths(content: &str) -> Vec<PathShape> {
         let op_start = operands.first().map(|o| o.1).unwrap_or(*tstart);
         match tok.as_str() {
             "q" => stack.push((ctm, stroke, fill, line_width, dash.clone(), cap, join)),
-            "Q" => if let Some((c, s2, f2, w, d2, cp, jn)) = stack.pop() {
-                ctm = c; stroke = s2; fill = f2; line_width = w; dash = d2; cap = cp; join = jn;
-            },
+            "Q" => if let Some((c, s2, f2, w, d2, cp, jn)) = stack.pop() { ctm = c; stroke = s2; fill = f2; line_width = w; dash = d2; cap = cp; join = jn; },
             "cm" => { let m = last(6); if m.len() == 6 {
-                ctm = [m[0]*ctm[0]+m[1]*ctm[2], m[0]*ctm[1]+m[1]*ctm[3],
-                       m[2]*ctm[0]+m[3]*ctm[2], m[2]*ctm[1]+m[3]*ctm[3],
-                       m[4]*ctm[0]+m[5]*ctm[2]+ctm[4], m[4]*ctm[1]+m[5]*ctm[3]+ctm[5]];
+                ctm = compose_ctm(ctm, [m[0], m[1], m[2], m[3], m[4], m[5]]);
             } }
             "w" => { let p = last(1); if p.len() == 1 { line_width = p[0]; } }
-            "d" => {
-                if !nums.is_empty() {
-                    dash = Some(Dash { array: nums[..nums.len() - 1].to_vec(), phase: nums[nums.len() - 1] });
-                } else {
-                    dash = None;
-                }
-            }
-            "J" => { let p = last(1); if p.len() == 1 { cap = p[0] as i32; } }
-            "j" => { let p = last(1); if p.len() == 1 { join = p[0] as i32; } }
+            "d" => { dash = if nums.is_empty() { None } else {
+                Some((nums[..nums.len() - 1].to_vec(), nums[nums.len() - 1])) }; }
+            "J" => { let p = last(1); if p.len() == 1 { cap = p[0]; } }
+            "j" => { let p = last(1); if p.len() == 1 { join = p[0]; } }
             "RG" => { let p = last(3); if p.len() == 3 { stroke = [p[0], p[1], p[2]]; } }
             "rg" => { let p = last(3); if p.len() == 3 { fill = [p[0], p[1], p[2]]; } }
             "G" => { let p = last(1); if p.len() == 1 { stroke = [p[0]; 3]; } }
@@ -549,14 +527,14 @@ fn parse_paths(content: &str) -> Vec<PathShape> {
             "m" | "l" => {
                 let p = last(2);
                 if p.len() == 2 {
-                    let entry = path.get_or_insert_with(|| (Vec::new(), op_start));
+                    let entry = path.get_or_insert_with(|| (Vec::new(), op_start, ctm));
                     entry.0.push(Seg { op: tok.clone(), pts: vec![xf(ctm, p[0], p[1])] });
                 }
             }
             "c" => {
                 let p = last(6);
                 if p.len() == 6 {
-                    let entry = path.get_or_insert_with(|| (Vec::new(), op_start));
+                    let entry = path.get_or_insert_with(|| (Vec::new(), op_start, ctm));
                     entry.0.push(Seg { op: "c".into(), pts: vec![
                         xf(ctm, p[0], p[1]), xf(ctm, p[2], p[3]), xf(ctm, p[4], p[5])] });
                 }
@@ -564,7 +542,7 @@ fn parse_paths(content: &str) -> Vec<PathShape> {
             "v" | "y" => {
                 let p = last(4);
                 if p.len() == 4 {
-                    let entry = path.get_or_insert_with(|| (Vec::new(), op_start));
+                    let entry = path.get_or_insert_with(|| (Vec::new(), op_start, ctm));
                     entry.0.push(Seg { op: tok.clone(), pts: vec![
                         xf(ctm, p[0], p[1]), xf(ctm, p[2], p[3])] });
                 }
@@ -575,39 +553,29 @@ fn parse_paths(content: &str) -> Vec<PathShape> {
             "re" => {
                 let p = last(4);
                 if p.len() == 4 {
-                    let entry = path.get_or_insert_with(|| (Vec::new(), op_start));
+                    let entry = path.get_or_insert_with(|| (Vec::new(), op_start, ctm));
                     entry.0.push(Seg { op: "re".into(), pts: vec![
                         xf(ctm, p[0], p[1]), xf(ctm, p[0] + p[2], p[1]),
                         xf(ctm, p[0] + p[2], p[1] + p[3]), xf(ctm, p[0], p[1] + p[3])] });
                 }
             }
             "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" => {
-                if let Some((segments, start)) = path.take() {
+                if let Some((segments, start, path_ctm)) = path.take() {
                     if !segments.is_empty() && tok != "n" {
                         let paint = match tok.as_str() {
                             "S" | "s" => "stroke",
                             "f" | "F" | "f*" => "fill",
                             _ => "fillStroke",
                         };
-                        let (mut minx, mut maxx, mut miny, mut maxy) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-                        for seg in &segments {
-                            for &(x, y) in &seg.pts {
-                                if x < minx { minx = x; }
-                                if x > maxx { maxx = x; }
-                                if y < miny { miny = y; }
-                                if y > maxy { maxy = y; }
-                            }
-                        }
-                        let bbox = if minx.is_finite() { [minx, miny, maxx - minx, maxy - miny] } else { [0.0; 4] };
-                        let sc = ctm_scale(ctm);
-                        let eff_lw = (line_width * sc * 10000.0).round() / 10000.0;
-                        let eff_dash = dash.as_ref().map(|d| Dash {
-                            array: d.array.iter().map(|v| (v * sc * 10000.0).round() / 10000.0).collect(),
-                            phase: (d.phase * sc * 10000.0).round() / 10000.0,
-                        });
+                        let closed = segments.iter().any(|s| s.op == "h" || s.op == "re")
+                            || matches!(tok.as_str(), "s" | "b" | "b*");
+                        let lw_scale = ctm_scale_factor(ctm);
                         shapes.push(PathShape {
-                            segments, bbox, stroke, fill, line_width: eff_lw,
-                            dash: eff_dash, cap, join, ctm,
+                            segments, closed, stroke, fill,
+                            line_width: line_width * lw_scale,
+                            dash: dash.clone().map(|(a, ph)| (
+                                a.iter().map(|v| v * lw_scale).collect(), ph * lw_scale)),
+                            cap, join, ctm: path_ctm,
                             paint: paint.into(), paint_op: tok.clone(),
                             start, end: *tend,
                         });
@@ -683,7 +651,6 @@ fn rewrite_vector_shapes(content: &str, line: &str) -> (String, usize) {
     let chars: Vec<char> = content.chars().collect();
     let mut ranges: Vec<(usize, usize, String)> = Vec::new();
     let fmt = |v: f64| format!("{:.2}", v);
-    let fmt_mat = |v: f64| format!("{:.6}", v);
     for (idx, obj) in &edits {
         let sh = match shapes.get(*idx) { Some(s) => s, None => continue };
         if obj.contains("\"delete\":true") || obj.contains("\"delete\": true") {
@@ -695,45 +662,53 @@ fn rewrite_vector_shapes(content: &str, line: &str) -> (String, usize) {
         let lw = json_number_field(obj, "lineWidth").unwrap_or(sh.line_width);
         let dx = json_number_field(obj, "dx").unwrap_or(0.0);
         let dy = json_number_field(obj, "dy").unwrap_or(0.0);
-        let sx = json_number_field(obj, "scaleX").unwrap_or(1.0);
-        let sy = json_number_field(obj, "scaleY").unwrap_or(1.0);
-        let (ox, oy) = (sh.bbox[0], sh.bbox[1]);
         let mut out = vec!["q".to_string()];
-        // #406 非單位 CTM 時先乘反矩陣重置 CTM，確保絕對座標、線寬與虛線不被二次變換
-        if !is_identity_mat(sh.ctm) {
-            if let Some(inv) = inv_mat(sh.ctm) {
-                out.push(format!("{} {} {} {} {} {} cm",
-                    fmt_mat(inv[0]), fmt_mat(inv[1]), fmt_mat(inv[2]),
-                    fmt_mat(inv[3]), fmt_mat(inv[4]), fmt_mat(inv[5])));
+        if sh.ctm != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
+            if let Some(inv) = invert_mat(sh.ctm) {
+                out.push(format!("{:.6} {:.6} {:.6} {:.6} {:.6} {:.6} cm",
+                    inv[0], inv[1], inv[2], inv[3], inv[4], inv[5]));
             }
         }
-        if sh.paint != "fill" {
+        // #406 與 JS 版同規格：paint 覆寫（填充開關）＋不透明度 ExtGState 名稱
+        let paint = json_string_field(obj, "paint").unwrap_or_else(|| sh.paint.clone());
+        if let Some(op) = json_number_field(obj, "opacity") {
+            if op < 0.999 {
+                out.push(format!("/PWDV{} gs",
+                    (op.clamp(0.0, 1.0) * 100.0).round() as i64));
+            }
+        }
+        if paint != "fill" {
             out.push(format!("{} {} {} RG", fmt(stroke[0]), fmt(stroke[1]), fmt(stroke[2])));
         }
-        if sh.paint != "stroke" {
+        if paint != "stroke" {
             out.push(format!("{} {} {} rg", fmt(fill[0]), fmt(fill[1]), fmt(fill[2])));
         }
         out.push(format!("{} w", fmt(lw)));
-        if let Some(ref d) = sh.dash {
-            let arr: Vec<String> = d.array.iter().map(|v| fmt(*v)).collect();
-            out.push(format!("[{}] {} d", arr.join(" "), fmt(d.phase)));
+        match &sh.dash {
+            Some((arr, phase)) => out.push(format!("[{}] {} d",
+                arr.iter().map(|v| fmt(*v)).collect::<Vec<_>>().join(" "), fmt(*phase))),
+            None => out.push("[] 0 d".into()),
         }
-        if sh.cap != 0 { out.push(format!("{} J", sh.cap)); }
-        if sh.join != 0 { out.push(format!("{} j", sh.join)); }
+        out.push(format!("{} J", sh.cap as i64));
+        out.push(format!("{} j", sh.join as i64));
         // v10：edit.points 依序取代各段端點（與 JS regenerateShape 同規格）
         let edit_points = json_points_field(obj);
+        let scale_x = json_number_field(obj, "scaleX").unwrap_or(1.0);
+        let scale_y = json_number_field(obj, "scaleY").unwrap_or(1.0);
+        let (mut ox, mut oy) = (f64::MAX, f64::MAX);
+        for seg in &sh.segments { for p in &seg.pts {
+            ox = ox.min(p.0); oy = oy.min(p.1);
+        } }
+        if !ox.is_finite() { ox = 0.0; oy = 0.0; }
         let mut point_idx = 0usize;
         let pt = |p: &(f64, f64), point_idx: &mut usize| -> String {
-            let use_scale = edit_points.is_empty();
-            let q = if *point_idx < edit_points.len() {
+            let (qx, qy) = if *point_idx < edit_points.len() {
                 edit_points[*point_idx]
             } else {
-                *p
+                (ox + (p.0 - ox) * scale_x, oy + (p.1 - oy) * scale_y)
             };
             *point_idx += 1;
-            let x = if use_scale { ox + (q.0 - ox) * sx } else { q.0 };
-            let y = if use_scale { oy + (q.1 - oy) * sy } else { q.1 };
-            format!("{} {}", fmt(x + dx), fmt(y + dy))
+            format!("{} {}", fmt(qx + dx), fmt(qy + dy))
         };
         for seg in &sh.segments {
             if seg.op == "h" { out.push("h".into()); continue; }
@@ -749,7 +724,10 @@ fn rewrite_vector_shapes(content: &str, line: &str) -> (String, usize) {
                 .map(|p| pt(p, &mut point_idx)).collect();
             out.push(format!("{} {}", pts.join(" "), seg.op));
         }
-        out.push(sh.paint_op.clone());
+        out.push(if paint == sh.paint { sh.paint_op.clone() }
+            else if paint == "stroke" { if sh.closed { "s".into() } else { "S".into() } }
+            else if paint == "fill" { "f".into() }
+            else if sh.closed { "b".into() } else { "B".into() });
         out.push("Q".into());
         ranges.push((sh.start, sh.end, out.join("\n")));
     }
@@ -928,30 +906,32 @@ mod tests {
     }
 
     #[test]
-    fn rewrite_vector_shapes_ctm_scaled_cad() {
-        // #406 CAD 縮放 CTM (0.05)：原始線寬 20 → 有效線寬 1pt，移動改寫重置 CTM 不被二次縮放
-        let content = "q 0.05 0 0 0.05 10 20 cm 20 w [40 20] 0 d 0 0 1 RG 1000 1000 m 3000 1000 l S 1000 2000 m 3000 2000 l S Q";
-        let parsed = parse_paths(content);
-        assert_eq!(parsed.len(), 2);
-        assert!((parsed[0].line_width - 1.0).abs() < 1e-4, "lw={}", parsed[0].line_width);
-        let d = parsed[0].dash.as_ref().expect("dash");
-        assert!((d.array[0] - 2.0).abs() < 1e-4 && (d.array[1] - 1.0).abs() < 1e-4);
-        assert!((parsed[0].segments[0].pts[0].0 - 60.0).abs() < 1e-4);
-        assert!((parsed[0].segments[0].pts[0].1 - 70.0).abs() < 1e-4);
-
+    fn vector_ctm_effective_width_and_move_no_residue() {
+        // #406 CAD CTM 縮小座標、原始線寬很大：有效粗細換算成 pt，
+        // 移動改寫重置 CTM，原路徑不殘留。
+        let content = "q 0.2 0 0 0.2 0 0 cm 1 0 0 RG 5 w [30 15] 0 d 500 500 m 1500 500 l S Q";
+        let shapes = parse_paths(content);
+        assert_eq!(shapes.len(), 1);
+        assert!((shapes[0].line_width - 1.0).abs() < 1e-9, "{}", shapes[0].line_width);
+        assert_eq!(shapes[0].segments[0].pts[0], (100.0, 100.0));
         let (out, applied) = rewrite_vector_shapes(content,
-            r##"{"edits":[{"index":0,"dx":25,"dy":-10,"stroke":"#ff0000","lineWidth":2.5}]}"##);
+            r##"{"edits":[{"index":0,"dx":10,"dy":20,"stroke":"#00ff00","lineWidth":2}]}"##);
         assert_eq!(applied, 1);
-        let reparsed = parse_paths(&out);
-        assert_eq!(reparsed.len(), 2);
-        assert!((reparsed[0].segments[0].pts[0].0 - 85.0).abs() < 0.05, "x0={}", reparsed[0].segments[0].pts[0].0);
-        assert!((reparsed[0].segments[0].pts[0].1 - 60.0).abs() < 0.05, "y0={}", reparsed[0].segments[0].pts[0].1);
-        assert!((reparsed[0].line_width - 2.5).abs() < 0.05, "lw={}", reparsed[0].line_width);
-        assert!((reparsed[0].stroke[0] - 1.0).abs() < 0.02);
-        // 第二條未編輯線條維持外層 CTM，位置與線寬不變
-        assert!((reparsed[1].segments[0].pts[0].0 - 60.0).abs() < 0.05);
-        assert!((reparsed[1].segments[0].pts[0].1 - 120.0).abs() < 0.05);
-        assert!((reparsed[1].line_width - 1.0).abs() < 0.05);
+        assert!(!out.contains("500 500 m"), "{}", out);
+        let after = parse_paths(&out);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].segments[0].pts[0], (110.0, 120.0));
+        assert_eq!(after[0].stroke, [0.0, 1.0, 0.0]);
+        assert_eq!(after[0].line_width, 2.0);
+        let (del, _) = rewrite_vector_shapes(content,
+            r#"{"edits":[{"index":0,"delete":true}]}"#);
+        assert_eq!(parse_paths(&del).len(), 0);
+        assert!(!del.contains("1500 500"));
+        // 巢狀 CTM：先平移外框、內層縮放，點 (10,0) -> 120
+        let nested = parse_paths(
+            "q 1 0 0 1 100 0 cm 2 0 0 2 0 0 cm 1 w 10 0 m 20 0 l S Q");
+        assert_eq!(nested[0].segments[0].pts[0], (120.0, 0.0));
+        assert_eq!(nested[0].line_width, 2.0);
     }
 
     #[test]

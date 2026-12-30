@@ -175,6 +175,91 @@
     return data;
   }
 
+  /* #415 未編輯既有圖片判定：抽取時記原圖 dataUrl 指紋，之後像素／
+     位置／尺寸／旋轉／翻轉／不透明度／混色任一改動即不再是未編輯。
+     未編輯時畫面不畫白框、存檔不替換不疊圖，透明底與背景原樣保留。
+     舊資料沒有指紋時不冒充未編輯，避免已編輯像素被略過。 */
+  function dataUrlHash(dataUrl) {
+    var s = String(dataUrl || '');
+    var h = 0x811c9dc5;
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    return s.length + ':' + h.toString(16);
+  }
+  function pixelsHash(data, w, h) {
+    var hash = 0x811c9dc5;
+    for (var i = 0; i < data.length; i++) {
+      hash ^= data[i];
+      hash = Math.imul(hash, 0x01000193) >>> 0;
+    }
+    return w + 'x' + h + ':' + hash.toString(16);
+  }
+  function isUneditedImageEdit(ann) {
+    if (!ann || ann.type !== 'imageedit' || !ann.orig || !ann.dataUrl) return false;
+    if (!ann.origDataHash || ann.origDataHash !== dataUrlHash(ann.dataUrl)) return false;
+    var o = ann.orig, eps = 0.01;
+    if (Math.abs((ann.x || 0) - o.x) > eps || Math.abs((ann.y || 0) - o.y) > eps ||
+        Math.abs((ann.w || 0) - o.w) > eps || Math.abs((ann.h || 0) - o.h) > eps) return false;
+    if (ann.rotation) return false;
+    if (ann.flipH) return false;
+    if (ann.opacity != null && ann.opacity !== 1) return false;
+    if (ann.blendMode && ann.blendMode !== 'Normal' && ann.blendMode !== 'normal') return false;
+    return true;
+  }
+
+  /* #415 編輯／移動既有圖片時重建原圖底下的背景：
+     rendered = alpha*img + (1-alpha)*bg，alpha<1 可反解 bg；
+     alpha≈1 處底下看不見，以周圍已知背景逐層擴散填補（邊緣取樣）。
+     回傳不透明 RGBA 背景，遮原圖用真實背景而非白色方框。 */
+  function reconstructBackground(rendered, img, w, h) {
+    checkData(rendered, w, h); checkData(img, w, h);
+    var out = new Uint8ClampedArray(w * h * 4);
+    var known = new Uint8Array(w * h);
+    var queue = [];
+    for (var p = 0; p < w * h; p++) {
+      var i = p * 4, a = img[i + 3] / 255;
+      /* 只用幾乎全透明的像素當已知背景種子：半透明邊緣反解會受
+         對齊／捨入誤差污染（原圖色被當背景向內擴散成殘影），
+         其餘像素一律靠周圍真背景擴散填補。 */
+      if (a < 0.05) {
+        var inv = 1 / (1 - a);
+        out[i] = clamp255(Math.round((rendered[i] - a * img[i]) * inv));
+        out[i + 1] = clamp255(Math.round((rendered[i + 1] - a * img[i + 1]) * inv));
+        out[i + 2] = clamp255(Math.round((rendered[i + 2] - a * img[i + 2]) * inv));
+        known[p] = 1; queue.push(p);
+      }
+      out[i + 3] = 255;
+    }
+    if (!queue.length) { // 整片不透明且無邊緣取樣：退回 rendered 本身
+      for (var j = 0; j < out.length; j += 4) {
+        out[j] = rendered[j]; out[j + 1] = rendered[j + 1]; out[j + 2] = rendered[j + 2];
+      }
+      return out;
+    }
+    for (var head = 0; head < queue.length; head++) {
+      var cur = queue[head], cx = cur % w, cy = (cur / w) | 0;
+      var nb = [cx > 0 ? cur - 1 : -1, cx < w - 1 ? cur + 1 : -1,
+        cy > 0 ? cur - w : -1, cy < h - 1 ? cur + w : -1];
+      for (var k = 0; k < 4; k++) {
+        var n = nb[k];
+        if (n < 0 || known[n]) continue;
+        known[n] = 1;
+        out[n * 4] = out[cur * 4];
+        out[n * 4 + 1] = out[cur * 4 + 1];
+        out[n * 4 + 2] = out[cur * 4 + 2];
+        queue.push(n);
+      }
+    }
+    return out;
+  }
+  function hasAlphaPixels(data) {
+    if (!data) return false;
+    for (var i = 3; i < data.length; i += 4) if (data[i] < 250) return true;
+    return false;
+  }
+
   var KERNELS = {
     blur: { weights: [1, 1, 1, 1, 1, 1, 1, 1, 1], divisor: 9 },
     gaussian: { weights: [1, 2, 1, 2, 4, 2, 1, 2, 1], divisor: 16 },
@@ -190,6 +275,11 @@
     adjustPixels: adjustPixels,
     convolve: convolve,
     parseRgb: parseRgb,
+    dataUrlHash: dataUrlHash,
+    pixelsHash: pixelsHash,
+    isUneditedImageEdit: isUneditedImageEdit,
+    reconstructBackground: reconstructBackground,
+    hasAlphaPixels: hasAlphaPixels,
     colorDistance: colorDistance,
     KERNELS: KERNELS
   };

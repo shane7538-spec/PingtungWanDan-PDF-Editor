@@ -441,7 +441,8 @@ function renderTrPreview() {
           '，已避開圖片與線條</span>' : '';
     html += '<label class="row" style="gap:6px;align-items:flex-start">' +
       '<input type="checkbox" class="ai-tr-pick" data-i="' + i + '"' +
-      (it.failed || (layout && layout.overflow) ? '' : ' checked') + '>' +
+      (it.failed || it.runSkipped || !String(it.translated || '').trim() ||
+        (layout && layout.overflow) ? '' : ' checked') + '>' +
       '<span style="flex:1"><span class="hint">' + esc(it.orig) + '</span>' +
       (it.failed
         ? '<br><span class="hint">⚠ ' + esc(it.failReason || '這段沒翻好') +
@@ -451,8 +452,15 @@ function renderTrPreview() {
       esc(it.translated) + '</textarea></span></label>';
   });
   el.innerHTML = html;
+  /* #421 全選只勾譯文非空的段落：舊版連空譯文（失敗段）一起勾，
+     按執行時整批被空段擋下，看起來像按鈕沒作用。 */
   const setAll = (v) => document.querySelectorAll('.ai-tr-pick')
-    .forEach(c => { c.checked = v; });
+    .forEach(c => {
+      if (!v) { c.checked = false; return; }
+      const ta = document.querySelector(
+        '.ai-tr-text[data-i="' + c.dataset.i + '"]');
+      c.checked = !!(ta && ta.value.trim());
+    });
   $('#ai-tr-all').addEventListener('click', () => setAll(true));
   $('#ai-tr-none').addEventListener('click', () => setAll(false));
   if (run) run.disabled = false;
@@ -678,32 +686,44 @@ async function runTranslateReplace() {
       return { ...trItems[i], translated: Core.cleanTranslateText(ta ? ta.value : trItems[i].translated) };
     });
   if (!picks.length) { trStatus('沒有勾選任何段落'); return; }
-  if (picks.some(p => !p.translated)) { trStatus('有勾選段落的譯文是空的，請填寫或取消勾選'); return; }
+  /* #421 逐段分類、個別跳過，不整批擋下：舊版勾選中只要有一段
+     譯文是空的（失敗段/全選連空段一起勾）或殘留中文，就整批
+     return，其餘有譯文的段落也不取代，按鈕看起來沒作用（wang
+     100 段預覽實機回報）。現在空譯文/殘留/放不下逐段跳過並
+     保留在預覽，其餘照常整批取代。 */
+  const emptyPicks = picks.filter(p => !p.translated);
   /* #193 執行前再驗殘留：預覽手改/舊預覽若仍含中文（目標非中文/
-     非日文），不執行、不計入已取代，請改好或取消勾選那幾段。 */
+     非日文），那幾段不執行、不計入已取代，保留預覽待改好。 */
   const runLang = ($('#ai-tr-lang') || {}).value || '';
-  const residual = picks.filter(p =>
+  const residualPicks = picks.filter(p => p.translated &&
     !Core.validateTranslation(p.orig || '', p.translated, runLang).ok &&
     /殘留/.test(Core.validateTranslation(p.orig || '', p.translated, runLang).reason));
-  if (residual.length) {
-    trStatus('有 ' + residual.length + ' 段譯文仍殘留中文（例如「' +
-      residual[0].translated.slice(0, 40) +
-      '」），未執行取代。請在預覽改掉中文或取消勾選那幾段，再按執行。');
-    return;
-  }
+  const usablePicks = picks.filter(p => p.translated &&
+    !residualPicks.includes(p));
   if (Core.planTranslateLayouts) {
-    const plans = Core.planTranslateLayouts(picks.map(p => ({ ...p })));
-    picks.forEach((p, i) => { p.layout = plans[i]; });
-  } else picks.forEach(p => {
+    const plans = Core.planTranslateLayouts(usablePicks.map(p => ({ ...p })));
+    usablePicks.forEach((p, i) => { p.layout = plans[i]; });
+  } else usablePicks.forEach(p => {
     p.layout = Core.planTranslateLayout
       ? Core.planTranslateLayout(p, p.translated, p.obstacles,
           { w: p.pageW, h: p.pageH }) : null;
   });
-  const overflowPicks = picks.filter(p => p.layout && p.layout.overflow);
-  const applyPicks = picks.filter(p => !(p.layout && p.layout.overflow));
+  const overflowPicks = usablePicks.filter(p => p.layout && p.layout.overflow);
+  const applyPicks = usablePicks.filter(p => !(p.layout && p.layout.overflow));
+  const skippedPicks = emptyPicks.concat(residualPicks, overflowPicks);
+  const skipNote = () =>
+    (emptyPicks.length
+      ? '另有 ' + emptyPicks.length +
+        ' 段譯文是空的已跳過（保留在預覽），填寫譯文後再勾選執行。' : '') +
+    (residualPicks.length
+      ? '另有 ' + residualPicks.length +
+        ' 段譯文仍殘留中文已跳過（保留在預覽），改掉中文後再勾選執行。' : '') +
+    (overflowPicks.length
+      ? '另有 ' + overflowPicks.length +
+        ' 段排版放不下已跳過（保留在預覽，未壓到圖片或線條），縮短譯文後可再執行。'
+      : '');
   if (!applyPicks.length) {
-    trStatus('勾選的 ' + overflowPicks.length +
-      ' 段排版都放不下，未執行取代，避免壓到圖片或線條。請縮短譯文後再執行。');
+    trStatus('勾選的段落都無法執行，未執行取代。' + skipNote());
     return;
   }
   busy = true;
@@ -712,6 +732,7 @@ async function runTranslateReplace() {
   B.pushHistory(); // 整批一次 undo
   try {
     const byPage = {};
+    let colorFallbackCount = 0;
     applyPicks.forEach(p => { (byPage[p.page] = byPage[p.page] || []).push(p); });
     Object.keys(byPage).forEach(pi => {
       const pg = B.pages[Number(pi)];
@@ -719,9 +740,11 @@ async function runTranslateReplace() {
       pg.anns = (pg.anns || []).filter(a =>
         !(a.type === 'textblock' && byPage[pi].some(p => overlaps(a, p))));
     });
-    // 底色保留（wang 截圖：警告框淺橘底被譯文白底蓋掉、表格線被遮）：
-    // 取樣原文區塊底色，畫面以取樣色遮舊字；存檔真刪除成功後不畫底色矩形，
-    // 原警告框/表格底色與框線原樣保留。eraseRect 緊貼文字，不外擴蓋框線。
+    // #408 原底色不動、譯文用原文字顏色（wang：把翻譯後的文字按照
+    // 原來的文字顏色貼回去就好，無白色或其他色塊）：同一批像素取
+    // 原底色（只供預覽/舊字刪不掉時緊貼遮原文）與原字色（譯文用）；
+    // 譯文區塊本身 bg 透明，存檔真刪除後不畫任何矩形。取不到原字色
+    // 才用可讀備援色，區塊標 colorFallback 並在完成訊息明說段數。
     const bgByPage = {};
     for (const pi of Object.keys(byPage)) {
       try {
@@ -729,12 +752,13 @@ async function runTranslateReplace() {
         bgByPage[pi] = canvas;
       } catch (e) { bgByPage[pi] = null; }
     }
-    const sampleBg = (p) => {
+    const sampleColors = (p) => {
       const pg0 = B.pages[p.page] || {};
       const canvas = bgByPage[p.page];
-      if (!canvas) return null; // #408 取不到底色不硬填白色
+      if (!canvas) return null; // #408 取不到不預設白色（白塊就是這樣來的）
       const ctx = canvas.getContext('2d');
       const H = canvas.height;
+      const samples = [];
       const orc = p.origRect || p;
       /* CropBox 原點：renderPageToCanvas 是裁切後畫布，取樣座標先扣原點 */
       const dimsBg = (B.sources[pg0.src] && B.sources[pg0.src].dims &&
@@ -770,40 +794,49 @@ async function runTranslateReplace() {
       let data;
       try { data = ctx.getImageData(x0, y0, x1 - x0 + 1, y1 - y0 + 1).data; }
       catch (e) { return null; }
-      const W = x1 - x0 + 1, HH = y1 - y0 + 1;
-      return Core.sampleDominantBg(data, W, HH, {
-        step: 2,
-        inMask: polys ? (xx, yy) => inPolys(x0 + xx + oxBg, oyBg + (H - (y0 + yy))) : null
-      });
+      const W = x1 - x0 + 1;
+      for (let yy = 0; yy <= y1 - y0; yy++) for (let xx = 0; xx < W; xx++) {
+        if (!inPolys(x0 + xx + oxBg, oyBg + (H - (y0 + yy)))) continue;
+        const i = (yy * W + xx) * 4;
+        /* #408 深色也要計票：黑底區跳過深色只剩筆畫，眾數變灰/白。
+           背景佔面積多數，眾數即原底色；筆畫色群即原文字顏色。
+           逐像素取樣，小字筆畫核心才取得到原色而非反鋸齒色。 */
+        samples.push([data[i], data[i + 1], data[i + 2]]);
+      }
+      return Core.pickTextAndBackgroundColors
+        ? Core.pickTextAndBackgroundColors(samples) : null;
     };
     applyPicks.forEach(p => {
       const plan = p.layout || { x: p.x, y: p.y, w: p.w, h: p.h,
         size: Core.fitFontSize(p.fontSize, p.translated, p.w, p.h, p.lineHeight),
         lineHeight: p.lineHeight || 1.3 };
       const orc = p.origRect || p;
-      /* #408 深底含黑底自動反白字：譯文底色一律透明，取樣原底色僅用於
-         決定字色以及預覽/舊字刪不掉時緊貼遮原文，不再整塊貼白/灰塊。 */
-      const sampledBg = sampleBg(p);
-      const bgRgb = /^#([0-9a-f]{6})$/i.test(sampledBg || '')
-        ? [0, 2, 4].map(i => parseInt(sampledBg.slice(1 + i, 3 + i), 16))
-        : [255, 255, 255];
-      const lum = 0.299 * bgRgb[0] + 0.587 * bgRgb[1] + 0.114 * bgRgb[2];
+      /* #408 譯文用原文字顏色、底色透明不貼色塊；原底色另存
+         coverColor，只供預覽/舊字刪不掉時緊貼遮原文。取不到原字色
+         才用備援色（colorFallback 標記＋完成訊息明說）。 */
+      const sampled = sampleColors(p);
+      const bg = sampled ? sampled.backgroundColor : null;
+      const textColor = sampled ? sampled.textColor : '#000000';
+      const origColor = sampled ? sampled.originalTextColor : null;
+      const colorFallback = !origColor;
+      if (colorFallback) colorFallbackCount++;
       B.addAnnNoHistory({ type: 'textblock',
         x: plan.x, y: plan.y, w: plan.w, h: plan.h,
         text: (plan.lines && plan.lines.length) ? plan.lines.join('\n') : p.translated,
         size: plan.size,
-        color: lum < 140 ? '#ffffff' : '#000000',
+        color: textColor, origColor, colorFallback,
         align: 'left', lineHeight: plan.lineHeight,
         lineSpacing: plan.lineHeight,
         /* #151 譯文不繼承斜體：中文無斜體字面，存檔以剪切矩陣模擬
            會讓字形歪斜（畫面正常、重開才歪）；粗體維持層級感。 */
         bold: !!p.bold || (p.fontSize || 0) >= 15, italic: false,
         fontFamily: 'jhenghei', cover: true,
-        bg: 'transparent', coverBg: sampledBg, preserveBackground: true,
+        bg: 'transparent', coverColor: bg,
+        preserveBackground: true,
         coverPolys: (p.coverPolys && p.coverPolys.length) ? p.coverPolys : null,
         origAngle: p.angle || 0,
         imageSource: p.source === 'image',
-        /* 緊貼原文逐行遮蓋（含圖片來源），不用整塊譯文框（不遮背景/分隔線/表格線） */
+        /* 緊貼原文逐行遮蓋（原底色），不用整塊譯文框、不外擴溢出標籤 */
         coverRects: (p.lines && p.lines.length)
           ? p.lines.map(l => {
               const cx = Math.max(orc.x, l.x);
@@ -813,23 +846,32 @@ async function runTranslateReplace() {
                 h: Math.max(0, Math.min(orc.y + orc.h,
                   l.y + (l.size || p.fontSize)) - cy) };
             }).filter(r => r.w > 0 && r.h > 0)
-          : p.source === 'image'
-          ? [{ x: orc.x - 1, y: orc.y - 1, w: orc.w + 2, h: orc.h + 2 }]
-          : null,
+          : [{ x: orc.x, y: orc.y, w: orc.w, h: orc.h }],
         eraseRect: { x: orc.x, y: orc.y, w: orc.w, h: orc.h },
         origText: p.orig, translatedByAgent: true }, p.page); // 旗標名保留相容舊文件
     });
     B.drawOverlay(); B.buildAnnotList();
     trStatus('已取代 ' + applyPicks.length + ' 段。存檔時舊英文真移除；' +
       '不滿意按一次 Ctrl+Z 整批復原。' +
-      (overflowPicks.length
-        ? '另有 ' + overflowPicks.length +
-          ' 段排版放不下已跳過（保留在預覽，未壓到圖片或線條），縮短譯文後可再執行。'
-        : ''));
+      (colorFallbackCount
+        ? '其中 ' + colorFallbackCount +
+          ' 段取不到原文字顏色，已用可讀備援色。' : '') + skipNote());
     logTranslate('✓ 翻譯取代 ' + applyPicks.length + ' 段（第 ' +
       [...new Set(applyPicks.map(p => p.page + 1))].join('、') + ' 頁）' +
-      (overflowPicks.length ? '；排版放不下跳過 ' + overflowPicks.length + ' 段' : ''));
-    trItems = overflowPicks.length ? overflowPicks : null; renderTrPreview();
+      (skippedPicks.length ? '；跳過 ' + skippedPicks.length + ' 段（空譯文 ' +
+        emptyPicks.length + '、殘留中文 ' + residualPicks.length +
+        '、排版放不下 ' + overflowPicks.length + '）' : ''));
+    /* #421 未套用段落全保留在預覽（未勾選＋跳過的），譯文以預覽
+       目前內容為準、維持未勾選，修正後勾選再執行，不必重翻整批。 */
+    const appliedIds = new Set(applyPicks.map(p => p.id));
+    const remaining = (trItems || []).filter(it => !appliedIds.has(it.id))
+      .map(it => {
+        const i = trItems.indexOf(it);
+        const ta = document.querySelector('.ai-tr-text[data-i="' + i + '"]');
+        return { ...it,
+          translated: ta ? ta.value : it.translated, runSkipped: true };
+      });
+    trItems = remaining.length ? remaining : null; renderTrPreview();
     restoreViewState(viewBefore); // #74 停留原頁/原捲動
   } catch (e) {
     B.restoreState(before);

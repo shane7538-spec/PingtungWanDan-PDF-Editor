@@ -11,7 +11,8 @@ async function makeFixture() {
   const doc = await L.PDFDocument.create();
   const font = await doc.embedFont(L.StandardFonts.Helvetica);
   const p1 = doc.addPage([595, 842]);
-  p1.drawText('Safety Guidelines', { x: 60, y: 760, size: 20, font });
+  p1.drawText('Safety Guidelines', { x: 60, y: 760, size: 20, font,
+    color: L.rgb(0.83, 0.18, 0.18) }); // 紅字標題：譯文須保留原字色
   // 警告框：淺橘底 + 橘框線（wang 截圖底色被白底蓋掉）
   p1.drawRectangle({ x: 50, y: 685, width: 420, height: 34,
     color: L.rgb(1, 0.95, 0.88), borderColor: L.rgb(0.95, 0.55, 0.1), borderWidth: 1.5 });
@@ -170,10 +171,19 @@ app.whenReady().then(async () => {
     check('譯文 textblock 原地寫入', await ev(
       `window.AppBridge.pages[0].anns.some(a=>a.type==='textblock'&&a.text==='安全須知'&&a.translatedByAgent&&a.eraseRect)`));
     const warnAnn = await ev(`(()=>{const a=window.AppBridge.pages[0].anns.find(a=>a.type==='textblock'&&a.text.includes('警告'));
-      return a?{bg:a.bg,coverBg:a.coverBg,preserve:!!a.preserveBackground,erase:a.eraseRect,w:a.w,h:a.h}:null})()`);
-    check('警告框譯文底色透明且 coverBg 取樣保留（非白底，#408）', !!warnAnn && warnAnn.preserve &&
-      warnAnn.bg === 'transparent' && warnAnn.coverBg && warnAnn.coverBg !== '#ffffff',
+      return a?{bg:a.bg,coverColor:a.coverColor,color:a.color,origColor:a.origColor,colorFallback:!!a.colorFallback,preserve:!!a.preserveBackground,erase:a.eraseRect,w:a.w,h:a.h}:null})()`);
+    check('#408 警告框譯文底色透明、原底色只供遮原文、字色為原黑字', !!warnAnn &&
+      warnAnn.preserve && warnAnn.bg === 'transparent' &&
+      warnAnn.coverColor && warnAnn.coverColor !== '#ffffff' &&
+      warnAnn.color === '#000000' && warnAnn.origColor === '#000000' &&
+      !warnAnn.colorFallback,
       JSON.stringify(warnAnn));
+    const titleAnn = await ev(`(()=>{const a=window.AppBridge.pages[0].anns.find(a=>a.type==='textblock'&&a.origText==='Safety Guidelines');
+      return a?{bg:a.bg,color:a.color,origColor:a.origColor,colorFallback:!!a.colorFallback}:null})()`);
+    check('#408 紅字標題譯文保留原紅字、底色透明', !!titleAnn &&
+      titleAnn.bg === 'transparent' && !titleAnn.colorFallback &&
+      /^#d[0-9a-f]2[0-9a-f]2[0-9a-f]$/i.test(titleAnn.color || ''),
+      JSON.stringify(titleAnn));
     const cover = await ev(`(()=>{const a=window.AppBridge.pages[0].anns.find(a=>a.type==='textblock'&&a.text.includes('警告'));
       return a?{rects:a.coverRects,erase:a.eraseRect}:null})()`);
     check('白底逐行貼合文字不遮分隔線', !!cover && cover.rects && cover.rects.length>=1 &&
@@ -267,6 +277,43 @@ app.whenReady().then(async () => {
     check('翻譯整份直接取代整份文件', await waitFor(
       `document.querySelector('#ai-tr-status').textContent.includes('已取代 3 段') &&
        window.AppBridge.pages[1].anns.some(a=>a.type==='textblock'&&a.translatedByAgent)`),
+      await ev(`document.querySelector('#ai-tr-status').textContent`));
+    /* #421 wang 實機：勾選含空譯文段時按執行整批沒作用。
+       全選不得勾空段；手動勾了空段也要逐段跳過、其餘照常取代，
+       空段保留預覽手填後可再執行。 */
+    await ev(`(async()=>{const f=await window.api.readFilePath(${JSON.stringify(FIXTURE)});
+      await window.AppBridge.openDocument(f.name,f.bytes,f.path,false);})()`);
+    await sleep(500);
+    await ev(`window.AppBridge.actions.v10AiTabTranslate();
+      document.querySelector('#ai-tr-scope').value='doc';
+      document.querySelector('#ai-tr-plan').click()`);
+    check('#421 預覽 3 段', await waitFor(
+      `document.querySelectorAll('.ai-tr-pick').length===3`),
+      await ev(`document.querySelector('#ai-tr-status').textContent`));
+    await ev(`document.querySelector('.ai-tr-text[data-i="0"]').value='';
+      document.querySelector('#ai-tr-all').click()`);
+    check('#421 全選不勾空譯文段、其餘全勾', await ev(
+      `!document.querySelector('.ai-tr-pick[data-i="0"]').checked &&
+       document.querySelector('.ai-tr-pick[data-i="1"]').checked &&
+       document.querySelector('.ai-tr-pick[data-i="2"]').checked`));
+    await ev(`document.querySelector('.ai-tr-pick[data-i="0"]').checked=true;
+      document.querySelector('#ai-tr-run').click()`);
+    check('#421 含空段執行：其餘 2 段照常取代、空段跳過明說', await waitFor(
+      `document.querySelector('#ai-tr-status').textContent.includes('已取代 2 段') &&
+       document.querySelector('#ai-tr-status').textContent.includes('1 段譯文是空的已跳過')`),
+      await ev(`document.querySelector('#ai-tr-status').textContent`));
+    check('#421 空段保留預覽未勾選、已套用段離開預覽', await ev(
+      `document.querySelectorAll('.ai-tr-pick').length===1 &&
+       !document.querySelector('.ai-tr-pick').checked &&
+       document.querySelector('.ai-tr-text').value==='' &&
+       window.AppBridge.pages[0].anns.filter(a=>a.type==='textblock'&&a.translatedByAgent).length===1 &&
+       window.AppBridge.pages[1].anns.some(a=>a.type==='textblock'&&a.translatedByAgent)`));
+    await ev(`document.querySelector('.ai-tr-text').value='安全指南';
+      document.querySelector('.ai-tr-pick').checked=true;
+      document.querySelector('#ai-tr-run').click()`);
+    check('#421 手填後再執行成功、預覽清空', await waitFor(
+      `document.querySelector('#ai-tr-status').textContent.includes('已取代 1 段') &&
+       document.querySelectorAll('.ai-tr-pick').length===0`),
       await ev(`document.querySelector('#ai-tr-status').textContent`));
     check('console error 0', errs.length === 0, errs.join('; ').slice(0,200));
   } catch (e) { check('例外', false, e.message); }

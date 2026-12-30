@@ -12,6 +12,15 @@
     (typeof require !== 'undefined' ? require('./v8-core.js') : null);
   var V9Core = global.V9Core ||
     (typeof require !== 'undefined' ? require('./v9-core.js') : null);
+  /* image-core 在瀏覽器載入順序可能晚於本檔，呼叫時才取 */
+  function imageCore() {
+    return global.ImageCore ||
+      (typeof require !== 'undefined' ? require('./image-core.js') : null);
+  }
+  function isUneditedImageEdit(ann) {
+    var ic = imageCore();
+    return !!(ic && ic.isUneditedImageEdit && ic.isUneditedImageEdit(ann));
+  }
 
   function hexToRgb(PDFLib, hex) {
     if (!/^#?[0-9a-f]{3}([0-9a-f]{3})?$/i.test(String(hex || ''))) return PDFLib.rgb(1, 1, 1);
@@ -182,14 +191,19 @@
       }
     }
   }
+  /* #408 遮原文顏色：取樣的原底色優先，其次舊資料的實心 bg；
+     都沒有就不畫色塊（不預設白色），譯文底色透明、字色為原文字顏色。 */
+  function coverColorOf(ann) {
+    if (/^#[0-9a-f]{6}$/i.test(ann.coverColor || '')) return ann.coverColor;
+    if (ann.bg && ann.bg !== 'transparent') return ann.bg;
+    return null;
+  }
   function drawCoverPolys(page, PDFLib, ann) {
     if (!ann.coverPolys || !ann.coverPolys.length ||
         Math.abs(ann.origAngle || 0) <= 3 || !page.drawSvgPath) return false;
-    var coverHex = (ann.coverBg && ann.coverBg !== 'transparent')
-      ? ann.coverBg
-      : (ann.bg && ann.bg !== 'transparent' ? ann.bg : (ann.preserveBackground ? null : '#ffffff'));
-    if (!coverHex) return false;
-    var col = hexToRgb(PDFLib, coverHex);
+    var coverCol = coverColorOf(ann);
+    if (!coverCol) return false;
+    var col = hexToRgb(PDFLib, coverCol);
     ann.coverPolys.forEach(function (poly) {
       var path = poly.map(function (q, i) {
         return (i ? 'L' : 'M') + q[0] + ' ' + (-q[1]);
@@ -243,11 +257,10 @@
           if (borderHex(ann)) page.drawRectangle({ x: ann.x, y: ann.y, width: ann.w, height: ann.h,
             borderColor: hexToRgb(PDFLib, ann.borderColor), borderWidth: ann.lineWidth || 1, opacity: 0, borderOpacity: op });
         } else if (ann.preserveBackground && ann.coverRects && ann.coverRects.length) {
-          var covHex0 = (ann.coverBg && ann.coverBg !== 'transparent')
-            ? ann.coverBg : (ann.bg && ann.bg !== 'transparent' ? ann.bg : null);
-          if (covHex0) ann.coverRects.forEach(function (r) {
+          var coverCol2 = coverColorOf(ann);
+          if (coverCol2) ann.coverRects.forEach(function (r) {
             page.drawRectangle({ x: r.x, y: r.y, width: r.w, height: r.h,
-              color: hexToRgb(PDFLib, covHex0) });
+              color: hexToRgb(PDFLib, coverCol2) });
           });
           if (borderHex(ann)) page.drawRectangle({ x: ann.x, y: ann.y, width: ann.w, height: ann.h,
             borderColor: hexToRgb(PDFLib, ann.borderColor), borderWidth: ann.lineWidth || 1, opacity: 0, borderOpacity: op });
@@ -261,32 +274,35 @@
           { bold: ann.bold, italic: ann.italic, align: ann.align, lineSpacing: ann.lineSpacing || ann.lineHeight, opacity: op });
         break;
       case 'textblock': {
-        // 原地編輯／翻譯取代區塊：#408 優先處理 preserveBackground，真刪除不畫底色，
-        // 刪不掉時僅以取樣原底色（coverBg）緊貼遮原文，取不到底色不硬貼白色色塊
-        var tbCoverHex = (ann.coverBg && ann.coverBg !== 'transparent')
-          ? ann.coverBg : (ann.bg && ann.bg !== 'transparent' ? ann.bg : null);
-        if (ann.preserveBackground && ctx.erased) {
+        // 原地編輯區塊：先遮蓋原文，再以區塊寬度換行寫回。
+        // 區塊被拖移時原文在 eraseRect 處，也要遮（#53）
+        if (ann.cover !== false && ann.bg === 'transparent' && !ctx.erased && ann.eraseRect) {
+          // #408 透明底、舊字刪不掉：只以原底色緊貼遮原文處，
+          // 不貼白塊；取不到原底色就不畫（不預設白色）
+          var coverCol3 = coverColorOf(ann);
+          if (coverCol3 && !drawCoverPolys(page, PDFLib, ann))
+          (ann.coverRects && ann.coverRects.length ? ann.coverRects : [ann.eraseRect])
+            .forEach(function (r) {
+              page.drawRectangle({ x: r.x, y: r.y, width: r.w, height: r.h,
+                color: hexToRgb(PDFLib, coverCol3) });
+            });
+          if (borderHex(ann)) page.drawRectangle({ x: ann.x - 2, y: ann.y - 2, width: ann.w + 4, height: ann.h + 6,
+            borderColor: hexToRgb(PDFLib, ann.borderColor), borderWidth: ann.lineWidth || 1, opacity: 0, borderOpacity: op });
+        } else if (ann.preserveBackground && ctx.erased) {
           // 翻譯取代底色保留：舊字真刪除後不畫任何底色矩形，
-          // 原黑底/照片/警告框底色/表格底色與框線原樣保留（只畫使用者邊框若有）
+          // 原警告框底色/表格底色與框線原樣保留（只畫使用者邊框若有）
           if (borderHex(ann)) page.drawRectangle({ x: ann.x - 2, y: ann.y - 2, width: ann.w + 4, height: ann.h + 6,
             borderColor: hexToRgb(PDFLib, ann.borderColor), borderWidth: ann.lineWidth || 1, opacity: 0, borderOpacity: op });
         } else if (ann.preserveBackground && !ctx.erased && ann.eraseRect) {
-          // 刪不掉舊字（含圖片來源）：只在有取樣到原底色時緊貼遮原文；旋轉標籤以 quad 遮
-          if (tbCoverHex && !drawCoverPolys(page, PDFLib, ann)) {
-            (ann.coverRects && ann.coverRects.length ? ann.coverRects : [ann.eraseRect])
-              .forEach(function (r) {
-                page.drawRectangle({ x: r.x, y: r.y, width: r.w, height: r.h,
-                  color: hexToRgb(PDFLib, tbCoverHex) });
-              });
-          }
-          if (borderHex(ann)) page.drawRectangle({ x: ann.x - 2, y: ann.y - 2, width: ann.w + 4, height: ann.h + 6,
-            borderColor: hexToRgb(PDFLib, ann.borderColor), borderWidth: ann.lineWidth || 1, opacity: 0, borderOpacity: op });
-        } else if (ann.cover !== false && ann.bg === 'transparent' && !ctx.erased && ann.eraseRect) {
-          // 透明背景但舊字刪不掉：只遮原文處，避免新舊疊字
-          if (!drawCoverPolys(page, PDFLib, ann))
-          page.drawRectangle({ x: ann.eraseRect.x, y: ann.eraseRect.y,
-            width: ann.eraseRect.w, height: ann.eraseRect.h,
-            color: hexToRgb(PDFLib, tbCoverHex || '#ffffff') });
+          // #408 刪不掉舊字：只以取樣原底色遮原文緊貼範圍；
+          // 旋轉標籤以 quad 遮；取不到原底色不畫白塊
+          var coverCol4 = coverColorOf(ann);
+          if (coverCol4 && !drawCoverPolys(page, PDFLib, ann))
+          (ann.coverRects && ann.coverRects.length ? ann.coverRects : [ann.eraseRect])
+            .forEach(function (r) {
+              page.drawRectangle({ x: r.x, y: r.y, width: r.w, height: r.h,
+                color: hexToRgb(PDFLib, coverCol4) });
+            });
           if (borderHex(ann)) page.drawRectangle({ x: ann.x - 2, y: ann.y - 2, width: ann.w + 4, height: ann.h + 6,
             borderColor: hexToRgb(PDFLib, ann.borderColor), borderWidth: ann.lineWidth || 1, opacity: 0, borderOpacity: op });
         } else if (ann.bg !== 'transparent' && (ann.cover !== false || ann.bg) && (!ctx.erased || ann.bg)) {
@@ -754,8 +770,20 @@
         break;
       }
       case 'imageedit': {
-        // 編輯既有圖片：先以白色遮蓋原圖位置，再寫入新圖（底層原圖物件仍在檔案中，見說明）
-        if (ann.orig) page.drawRectangle({ x: ann.orig.x, y: ann.orig.y, width: ann.orig.w, height: ann.orig.h, color: PDFLib.rgb(1, 1, 1) });
+        /* 底層替換失敗時的備援：以選取時重建的真實背景遮原圖，
+           不填白色方框（#415：透明圖編輯／移動後白底蓋住背景）。
+           無背景且確定原圖不透明的舊資料才保留白填色。 */
+        if (ann.bgPatch) {
+          var br = ann.bgPatchRect || ann.orig;
+          if (br) {
+            var bb = dataUrlToBytes(ann.bgPatch);
+            var bimg = /image\/png/.test(ann.bgPatch)
+              ? await doc.embedPng(bb) : await doc.embedJpg(bb);
+            page.drawImage(bimg, { x: br.x, y: br.y, width: br.w, height: br.h });
+          }
+        } else if (ann.orig && ann.origHasAlpha === false) {
+          page.drawRectangle({ x: ann.orig.x, y: ann.orig.y, width: ann.orig.w, height: ann.orig.h, color: PDFLib.rgb(1, 1, 1) });
+        }
         if (ann.dataUrl) {
           var b2 = dataUrlToBytes(ann.dataUrl);
           var img2 = /image\/png/.test(ann.dataUrl) ? await doc.embedPng(b2) : await doc.embedJpg(b2);
@@ -1511,7 +1539,8 @@
     var eraseAnns = anns.filter(function (a) {
       return (a.type === 'textblock' && a.cover !== false) || a.type === 'cover';
     });
-    var imageAnns = anns.filter(function (a) { return a.type === 'imageedit' && a.orig && a.dataUrl; });
+    /* #415 未編輯不底層替換 */
+    var imageAnns = anns.filter(function (a) { return a.type === 'imageedit' && a.orig && a.dataUrl && !isUneditedImageEdit(a); });
     var vectorEdits = pg.vectorEdits || [];
     if (!eraseAnns.length && !imageAnns.length && !vectorEdits.length) return result;
     /* Contents 可能是 ref、ref 陣列，或直接串流物件（#151：直接
@@ -1591,6 +1620,35 @@
         ' 個向量形狀編輯無法套用到內容串流（可能在表單物件內），已略過。');
     }
     result.vectorApplied = vectorApplied;
+    /* #406 向量不透明度 /PWDVnn gs 需要頁面 ExtGState 資源，
+       否則閱讀器找不到名稱會忽略（存檔看似沒改）。 */
+    var opNames = {};
+    vectorEdits.forEach(function (e) {
+      if (e.opacity != null && e.opacity < 0.999)
+        opNames['PWDV' + Math.round(Math.max(0, Math.min(1, e.opacity)) * 100)] =
+          Math.max(0, Math.min(1, e.opacity));
+    });
+    if (Object.keys(opNames).length) {
+      try {
+        var res = page.node.Resources();
+        if (!res) {
+          res = out.context.obj({});
+          page.node.set(PDFLib.PDFName.of('Resources'), res);
+        }
+        var egs = res.lookup(PDFLib.PDFName.of('ExtGState'));
+        if (!egs || !egs.set) {
+          egs = out.context.obj({});
+          res.set(PDFLib.PDFName.of('ExtGState'), egs);
+        }
+        Object.keys(opNames).forEach(function (name) {
+          egs.set(PDFLib.PDFName.of(name), out.context.obj({
+            Type: 'ExtGState', CA: opNames[name], ca: opNames[name]
+          }));
+        });
+      } catch (e) {
+        if (onWarning) onWarning('向量不透明度資源寫入失敗：' + e.message);
+      }
+    }
     var xobjects = null;
     try {
       var resources = page.node.Resources();
@@ -1681,7 +1739,7 @@
       var pg0 = opts.pages[idx];
       if (pg0.blank || pg0.imageDataUrl) return;
       var hasImageEdit = (pg0.anns || []).some(function (a) {
-        return a.type === 'imageedit' && a.orig && a.dataUrl;
+        return a.type === 'imageedit' && a.orig && a.dataUrl && !isUneditedImageEdit(a);
       });
       if (hasImageEdit) return;
       if ((pg0.vectorEdits || []).length) return; // 向量改寫改內容串流，不可共享
@@ -1766,6 +1824,7 @@
         }
         if (ann.type === 'link') { if (!opts.flattenAll) linkAnns.push({ ann: ann, page: page }); continue; }
         if (rewrite.replacedAnns.has(ann)) continue;
+        if (isUneditedImageEdit(ann)) continue; // #415 未編輯：不畫白框不疊圖
         try { await drawAnnotation(out, page, ann, { PDFLib: PDFLib, font: font, erased: rewrite.erasedAnns.has(ann) }); }
         catch (e) { skippedAnns++; if (opts.onWarning) opts.onWarning('有註解無法寫入已略過：' + e.message); }
       }
