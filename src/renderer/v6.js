@@ -494,6 +494,132 @@ const v6actions = {
       B.status('已刪除 ' + remove.size + ' 頁重複頁，剩 ' + B.pages.length + ' 頁');
     }
   },
+  v6Interleave: async () => {
+    if (!B.needDoc()) return;
+    const ok = await B.showModal('雙面掃描交錯合併',
+      '<div class="row"><label>背面來源</label><select id="v6-il-src">' +
+        '<option value="other" selected>選取另一份 PDF（背面掃描檔）</option>' +
+        '<option value="half">目前文件對半拆開交錯（前半正面／後半背面）</option>' +
+      '</select></div>' +
+      '<div class="row"><label><input id="v6-il-rev" type="checkbox" checked> 背面頁序反轉（適用單面掃描器翻面掃描）</label></div>' +
+      '<div class="row"><label>每組交錯頁數</label><input id="v6-il-step" type="number" min="1" max="10" value="1"></div>' +
+      '<p class="hint">例：正面 1、3、5 與翻面掃描背面 6、4、2 交錯後自動還原為 1、2、3、4、5、6 頁。</p>');
+    if (!ok) return;
+    const srcMode = $('#v6-il-src').value;
+    const reverseBack = $('#v6-il-rev').checked;
+    const groupSize = Math.max(1, parseInt($('#v6-il-step').value, 10) || 1);
+    let frontPages = [], backPages = [];
+    if (srcMode === 'half') {
+      if (B.pages.length < 2) { B.status('目前文件至少需要 2 頁才能對半交錯'); return; }
+      const mid = Math.ceil(B.pages.length / 2);
+      frontPages = B.pages.slice(0, mid);
+      backPages = B.pages.slice(mid);
+    } else {
+      const files = await window.api.openPdf(false);
+      if (!files.length) return;
+      B.status('載入背面掃描檔中…');
+      const src = await B.loadSource(files[0].name, files[0].bytes, files[0].path);
+      const srcIdx = B.sources.length;
+      B.sources.push(src);
+      B.formValues[srcIdx] = {};
+      frontPages = B.pages.slice();
+      for (let i = 0; i < src.pageCount; i++) {
+        backPages.push({ id: B.newId(), src: srcIdx, srcIndex: i, blank: false, rot: 0, anns: [] });
+      }
+    }
+    B.pushHistory();
+    const merged = V6.interleavePages(frontPages, backPages, { reverseBack, groupSize });
+    replacePages(merged);
+    B.setCurrent(0);
+    B.refreshAll(); B.buildAnnotList();
+    B.status('交錯合併完成，共 ' + B.pages.length + ' 頁（可 Ctrl+Z 復原）');
+  },
+  v6BlankPages: async () => {
+    if (!B.needDoc()) return;
+    const ok = await B.showModal('空白頁自動偵測與處理',
+      '<div class="row"><label>處理方式</label><select id="v6-bp-act">' +
+        '<option value="delete" selected>自動偵測並刪除空白頁</option>' +
+        '<option value="split">以空白頁作為分隔線，分割成多份 PDF</option>' +
+      '</select></div>' +
+      '<div class="row"><label>空白判定靈敏度</label><select id="v6-bp-sens">' +
+        '<option value="0.001">嚴格（僅純白頁）</option>' +
+        '<option value="0.0025" selected>標準（推薦，容許微弱噪點）</option>' +
+        '<option value="0.008">寬鬆（容許掃描灰塵與輕微透背）</option>' +
+      '</select></div>' +
+      '<div class="row"><label>忽略邊緣比例 %</label><input id="v6-bp-margin" type="number" min="0" max="20" value="5"></div>' +
+      '<p class="hint">逐頁分析像素亮度並自動避開掃描邊緣黑框，偵測後會先列出空白頁供確認。</p>');
+    if (!ok) return;
+    const act = $('#v6-bp-act').value;
+    const maxNonWhiteRatio = parseFloat($('#v6-bp-sens').value) || 0.0025;
+    const marginRatio = Math.max(0, Math.min(0.2, (parseFloat($('#v6-bp-margin').value) || 5) / 100));
+    B.showProgress('偵測空白頁');
+    const blanks = [];
+    try {
+      for (let i = 0; i < B.pages.length; i++) {
+        B.setProgress((i + 1) / B.pages.length, '掃描第 ' + (i + 1) + ' / ' + B.pages.length + ' 頁…');
+        const pg = B.pages[i];
+        const vs = B.pageViewSize(pg);
+        const rScale = Math.min(0.35, Math.max(0.15, 180 / Math.max(1, vs.w)));
+        const { canvas } = await B.renderPageToCanvas(pg, rScale);
+        if (pg.anns && pg.anns.length) {
+          const annC = document.createElement('canvas');
+          annC.width = canvas.width; annC.height = canvas.height;
+          annC.style.width = canvas.width + 'px'; annC.style.height = canvas.height + 'px';
+          try { B.drawAnnsToCanvas(annC, i, rScale); } catch (_) {}
+          canvas.getContext('2d').drawImage(annC, 0, 0);
+        }
+        const img = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+        const res = V6.isBlankPageRgba(img.data, canvas.width, canvas.height, { marginRatio, maxNonWhiteRatio });
+        if (res.isBlank) blanks.push(i);
+      }
+    } finally { B.hideProgress(); }
+
+    if (!blanks.length) {
+      await B.showModal('空白頁處理', '<p>✓ 未偵測到任何空白頁。</p>');
+      return;
+    }
+    const pageNums = blanks.map(i => i + 1).join('、');
+    if (act === 'delete') {
+      if (blanks.length >= B.pages.length) {
+        await B.showModal('空白頁處理', '<p>全部 ' + B.pages.length + ' 頁皆判定為空白頁，無法全部刪除（至少需保留 1 頁）。</p>');
+        return;
+      }
+      const confirmDel = await B.showModal('確認刪除空白頁',
+        '<p>共偵測到 ' + blanks.length + ' 頁空白頁：第 ' + pageNums + ' 頁。</p>' +
+        '<p class="hint">按確定立即移除這些空白頁（可按 Ctrl+Z 復原）。</p>');
+      if (!confirmDel) return;
+      const drop = new Set(blanks);
+      B.pushHistory();
+      replacePages(B.pages.filter((_, i) => !drop.has(i)));
+      B.setCurrent(Math.min(B.current, B.pages.length - 1));
+      B.refreshAll(); B.buildAnnotList();
+      B.status('已刪除 ' + blanks.length + ' 頁空白頁，剩餘 ' + B.pages.length + ' 頁');
+    } else {
+      const segs = V6.splitRangesByBlanks(B.pages.length, blanks);
+      if (!segs.length) {
+        await B.showModal('空白頁分割', '<p>全部皆為空白頁，無法分割出非空白文件。</p>');
+        return;
+      }
+      const confirmSplit = await B.showModal('確認依空白頁分割',
+        '<p>偵測到 ' + blanks.length + ' 頁空白分隔頁（第 ' + pageNums + ' 頁），將輸出 ' + segs.length + ' 份 PDF：</p>' +
+        '<p class="hint">' + segs.map((s, k) => '第 ' + (k + 1) + ' 份：原第 ' + (s[0] + 1) + '–' + (s[s.length - 1] + 1) + ' 頁（共 ' + s.length + ' 頁）').join('<br>') + '</p>');
+      if (!confirmSplit) return;
+      const folder = await window.api.chooseFolder('選擇分割輸出資料夾');
+      if (!folder) return;
+      const base = B.defaultSaveName('').replace(/\.pdf$/i, '');
+      const files = [];
+      B.showProgress('依空白頁分割中…');
+      try {
+        for (let k = 0; k < segs.length; k++) {
+          B.setProgress((k + 1) / segs.length, '產生第 ' + (k + 1) + ' / ' + segs.length + ' 份…');
+          const bytes = await B.buildOutput(segs[k]);
+          files.push({ name: base + '-區塊' + (k + 1) + '.pdf', bytes });
+        }
+        const saved = await window.api.saveToFolder(folder, files);
+        B.status(saved ? '已依空白頁分割成 ' + saved.length + ' 份到 ' + folder : '已取消');
+      } finally { B.hideProgress(); }
+    }
+  },
   v6AnnotSummary: async () => {
     if (!B.needDoc()) return;
     const ok = await B.showModal('註解摘要文件',

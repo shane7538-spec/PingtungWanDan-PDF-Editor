@@ -437,6 +437,73 @@ var PAGE_SIZES = {
   legal: { w: 612, h: 1008, label: 'Legal' }
 };
 
+/* ---------- 雙面掃描交錯合併（Interleave） ---------- */
+function interleavePages(frontPages, backPages, opts) {
+  opts = opts || {};
+  var f = (frontPages || []).slice();
+  var b = (backPages || []).slice();
+  if (opts.reverseBack !== false) b.reverse();
+  var step = Math.max(1, parseInt(opts.groupSize, 10) || 1);
+  var first = opts.startWith === 'back' ? b : f;
+  var second = opts.startWith === 'back' ? f : b;
+  var out = [];
+  var fi = 0, si = 0;
+  while (fi < first.length || si < second.length) {
+    for (var k = 0; k < step && fi < first.length; k++) out.push(first[fi++]);
+    for (var j = 0; j < step && si < second.length; j++) out.push(second[si++]);
+  }
+  return out;
+}
+
+/* ---------- 空白頁像素偵測（忽略掃描邊緣陰影） ---------- */
+function isBlankPageRgba(rgba, width, height, opts) {
+  opts = opts || {};
+  var w = Math.max(0, width | 0), h = Math.max(0, height | 0);
+  if (!rgba || !w || !h) return { isBlank: true, nonWhiteRatio: 0, nonWhitePixels: 0, checkedPixels: 0 };
+  var margin = opts.marginRatio != null ? Math.max(0, Math.min(0.4, Number(opts.marginRatio))) : 0.05;
+  var whiteThr = opts.whiteThreshold != null ? Number(opts.whiteThreshold) : 242;
+  var maxRatio = opts.maxNonWhiteRatio != null ? Number(opts.maxNonWhiteRatio) : 0.0025;
+  var x0 = Math.floor(w * margin), x1 = Math.max(x0 + 1, Math.ceil(w * (1 - margin)));
+  var y0 = Math.floor(h * margin), y1 = Math.max(y0 + 1, Math.ceil(h * (1 - margin)));
+  var nonWhite = 0, checked = 0;
+  for (var y = y0; y < y1; y++) {
+    var rowOff = y * w * 4;
+    for (var x = x0; x < x1; x++) {
+      var i = rowOff + x * 4;
+      var a = rgba[i + 3];
+      checked++;
+      if (a === 0) continue;
+      var r = rgba[i], g = rgba[i + 1], b = rgba[i + 2];
+      var luma = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (luma < whiteThr) nonWhite++;
+    }
+  }
+  var ratio = checked > 0 ? nonWhite / checked : 0;
+  return {
+    isBlank: ratio <= maxRatio,
+    nonWhiteRatio: ratio,
+    nonWhitePixels: nonWhite,
+    checkedPixels: checked
+  };
+}
+
+/* ---------- 依空白分隔頁切分頁面區段 ---------- */
+function splitRangesByBlanks(totalPages, blankIndices) {
+  var blankSet = {};
+  (blankIndices || []).forEach(function (i) { blankSet[i] = true; });
+  var segments = [];
+  var cur = [];
+  for (var p = 0; p < totalPages; p++) {
+    if (blankSet[p]) {
+      if (cur.length) { segments.push(cur); cur = []; }
+    } else {
+      cur.push(p);
+    }
+  }
+  if (cur.length) segments.push(cur);
+  return segments;
+}
+
 /* ---------- 工作階段 ----------
    session: {name, savedAt, docs:[{name,path,page,scale}], active} */
 function sessionSerialize(name, docs, active) {
@@ -503,6 +570,7 @@ var api = {
   bmExportText: bmExportText, bmExportHtml: bmExportHtml, bmParseImport: bmParseImport,
   bmEveryNPages: bmEveryNPages, bmFromHeadingLines: bmFromHeadingLines,
   pageDuplicate: pageDuplicate, pageReverse: pageReverse, pageSwap: pageSwap,
+  interleavePages: interleavePages, isBlankPageRgba: isBlankPageRgba, splitRangesByBlanks: splitRangesByBlanks,
   hashText: hashText, findDuplicatePages: findDuplicatePages, PAGE_SIZES: PAGE_SIZES, resizePlan: resizePlan,
   sessionSerialize: sessionSerialize, sessionValidate: sessionValidate,
   annotSummary: annotSummary, esc: esc
