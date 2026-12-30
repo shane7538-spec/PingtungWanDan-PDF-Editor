@@ -839,6 +839,44 @@
         fontName: '', ocr: true, vision: true };
     });
   }
+  /* #408 底色取樣（含黑底／深色）：不再跳過 r/g/b < 40，眾數自然是背景色；
+     無有效像素時回 null（不硬預設白色）。 */
+  function sampleDominantBg(rgba, width, height, opts) {
+    if (!rgba || !width || !height || width <= 0 || height <= 0) return null;
+    opts = opts || {};
+    var step = Math.max(1, opts.step || 2);
+    var inMask = typeof opts.inMask === 'function' ? opts.inMask : null;
+    var counts = {};
+    var best = null, bestN = 0;
+    for (var yy = 0; yy < height; yy += step) {
+      for (var xx = 0; xx < width; xx += step) {
+        if (inMask && !inMask(xx, yy)) continue;
+        var i = (yy * width + xx) * 4;
+        if (i + 3 >= rgba.length) continue;
+        if (rgba[i + 3] < 128) continue;
+        var r = Math.min(255, Math.round(rgba[i] / 8) * 8);
+        var g = Math.min(255, Math.round(rgba[i + 1] / 8) * 8);
+        var b = Math.min(255, Math.round(rgba[i + 2] / 8) * 8);
+        var key = r + ',' + g + ',' + b;
+        var n = (counts[key] || 0) + 1;
+        counts[key] = n;
+        if (n > bestN) { bestN = n; best = key; }
+      }
+    }
+    if (!best) return null;
+    var rgb = best.split(',').map(Number);
+    if (rgb[0] > 248 && rgb[1] > 248 && rgb[2] > 248) return '#ffffff';
+    return '#' + rgb.map(function (v) {
+      return Math.max(0, Math.min(255, v)).toString(16).padStart(2, '0');
+    }).join('');
+  }
+  function contrastTextColor(bgHex) {
+    var bgRgb = /^#([0-9a-f]{6})$/i.test(bgHex || '')
+      ? [0, 2, 4].map(function (i) { return parseInt(bgHex.slice(1 + i, 3 + i), 16); })
+      : [255, 255, 255];
+    var lum = 0.299 * bgRgb[0] + 0.587 * bgRgb[1] + 0.114 * bgRgb[2];
+    return lum < 140 ? '#ffffff' : '#000000';
+  }
   var api = {
     isTranslatable: isTranslatable, chunkSegments: chunkSegments,
     normalizeTranslateTarget: normalizeTranslateTarget,
@@ -854,7 +892,9 @@
     planTranslateLayouts: planTranslateLayouts,
     ocrWordsToTranslateItems: ocrWordsToTranslateItems,
     buildVisionOcrMessages: buildVisionOcrMessages,
-    parseVisionOcrItems: parseVisionOcrItems };
+    parseVisionOcrItems: parseVisionOcrItems,
+    sampleDominantBg: sampleDominantBg,
+    contrastTextColor: contrastTextColor };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.TranslateReplaceCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);

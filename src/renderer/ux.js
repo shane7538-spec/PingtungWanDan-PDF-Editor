@@ -653,24 +653,33 @@
   document.addEventListener('pointerdown', e => {
     if (e.button !== 0) return;
     if (e.target.id !== 'overlay') return;
-    // 既有向量選取：控制點縮放 / 框內拖曳移動（編輯內容與形狀工具皆可）
+    // 既有向量選取：控制點縮放 / 框內拖曳移動（選取、編輯內容與形狀工具皆可，#406）
     if (B.selectedVector && B.selectedVector.pageIdx === B.current &&
-        (B.tool === 'editobjects' || SHAPE_TOOLS.includes(B.tool))) {
+        (B.tool === 'select' || B.tool === 'editobjects' || SHAPE_TOOLS.includes(B.tool))) {
       const sv = B.selectedVector, pg = B.pages[sv.pageIdx], sh = sv.shape;
       const edit0 = B.vectorEditOf(pg, sh.index);
       const b = B.vectorBBox(sh, edit0);
       const p0 = pdfPoint(e);
       const tol = 8 / Math.max(B.scale, 0.5);
-      const dirs = [['nw',b.x,b.y+b.h],['n',b.x+b.w/2,b.y+b.h],['ne',b.x+b.w,b.y+b.h],
-        ['w',b.x,b.y+b.h/2],['e',b.x+b.w,b.y+b.h/2],
-        ['sw',b.x,b.y],['s',b.x+b.w/2,b.y],['se',b.x+b.w,b.y]];
+      const [shOx, shOy, shOw, shOh] = sh.bbox || [0, 0, 0, 0];
+      const dirs = [];
+      if (shOw > 1 && shOh > 1) {
+        dirs.push(['nw',b.x,b.y+b.h],['n',b.x+b.w/2,b.y+b.h],['ne',b.x+b.w,b.y+b.h],
+          ['w',b.x,b.y+b.h/2],['e',b.x+b.w,b.y+b.h/2],
+          ['sw',b.x,b.y],['s',b.x+b.w/2,b.y],['se',b.x+b.w,b.y]);
+      }
       // 節點拖曳改端點（m/l 節點，橘色小圓點）
       const flatPts = [];
       (sh.segments || []).forEach(seg => (seg.pts || []).forEach(pt =>
         flatPts.push({ seg, pt })));
+      const sx0 = edit0.scaleX != null ? edit0.scaleX : 1;
+      const sy0 = edit0.scaleY != null ? edit0.scaleY : 1;
+      const ox0 = shOx, oy0 = shOy;
       const nodeIdx = flatPts.findIndex((f, i) => {
         if (f.seg.op !== 'm' && f.seg.op !== 'l') return false;
-        const q = (edit0.points && i < edit0.points.length) ? edit0.points[i] : f.pt;
+        const q = (edit0.points && i < edit0.points.length)
+          ? edit0.points[i]
+          : [ox0 + (f.pt[0] - ox0) * sx0, oy0 + (f.pt[1] - oy0) * sy0];
         return Math.hypot(p0.x - (q[0] + (edit0.dx || 0)),
           p0.y - (q[1] + (edit0.dy || 0))) <= tol;
       });
@@ -678,7 +687,9 @@
         e.preventDefault(); e.stopPropagation();
         let pushed = false;
         const basePoints = flatPts.map((f, i) =>
-          (edit0.points && i < edit0.points.length) ? edit0.points[i].slice() : f.pt.slice());
+          (edit0.points && i < edit0.points.length)
+            ? edit0.points[i].slice()
+            : [ox0 + (f.pt[0] - ox0) * sx0, oy0 + (f.pt[1] - oy0) * sy0]);
         const move = ev => {
           const p = pdfPoint(ev);
           if (!pushed) { B.pushHistory(); pushed = true; }
@@ -689,7 +700,10 @@
         };
         const up = () => { document.removeEventListener('pointermove', move);
           document.removeEventListener('pointerup', up); B.drawOverlay();
-          if (pushed) B.status('節點已移動，存檔時真改寫內容串流'); };
+          if (pushed) {
+            if (window.V8Layer && window.V8Layer.renderShapeEditor) window.V8Layer.renderShapeEditor(pg, sh);
+            B.status('節點已移動，存檔時真改寫內容串流');
+          } };
         document.addEventListener('pointermove', move);
         document.addEventListener('pointerup', up);
         return;
@@ -726,7 +740,10 @@
         };
         const up = () => { document.removeEventListener('pointermove',move);
           document.removeEventListener('pointerup',up); B.drawOverlay();
-          if (pushed) B.status('向量形狀已調整，存檔時真改寫內容串流'); };
+          if (pushed) {
+            if (window.V8Layer && window.V8Layer.renderShapeEditor) window.V8Layer.renderShapeEditor(pg, sh);
+            B.status('向量形狀已調整，存檔時真改寫內容串流');
+          } };
         document.addEventListener('pointermove',move);
         document.addEventListener('pointerup',up);
         return;
@@ -747,6 +764,8 @@
               await window.V8Layer.buildContentTreePane(B.current);
               window.V8Layer.renderShapeEditor(B.pages[B.current],sh); B.drawOverlay(); }
             B.status('已選取既有向量形狀：拖曳移動、控制點縮放、Delete 刪除');
+          } else if (B.selectedVector) {
+            B.selectVector(null, null);
           }
         } catch(err) {}
       };

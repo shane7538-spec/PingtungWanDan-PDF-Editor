@@ -384,7 +384,7 @@ pub fn sibling_aux(model_path: &str, needle: &str) -> Option<PathBuf> {
     let main_name = Path::new(model_path).file_name()?.to_string_lossy().to_string();
     if is_aux_model_name(&main_name) { return None; }
     let mut cands: Vec<(i32, u64, PathBuf)> = Vec::new();
-    let mut scan = |folder: &Path, top: bool, cands: &mut Vec<(i32,u64,PathBuf)>| {
+    let scan = |folder: &Path, top: bool, cands: &mut Vec<(i32,u64,PathBuf)>| {
         if let Ok(rd) = std::fs::read_dir(folder) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().to_lowercase();
@@ -4329,9 +4329,9 @@ HTTPServer(('127.0.0.1', port), H).serve_forever()
     fn gguf_aux_compat_and_no_overwrite() {
         fn gguf(meta: &[(&str, Value)], tensors: &[&str]) -> Vec<u8> {
             let mut buf = Vec::new();
-            let mut u32v = |buf: &mut Vec<u8>, v: u32| buf.extend(v.to_le_bytes());
-            let mut u64v = |buf: &mut Vec<u8>, v: u64| buf.extend(v.to_le_bytes());
-            let mut s = |buf: &mut Vec<u8>, v: &str| {
+            let u32v = |buf: &mut Vec<u8>, v: u32| buf.extend(v.to_le_bytes());
+            let u64v = |buf: &mut Vec<u8>, v: u64| buf.extend(v.to_le_bytes());
+            let s = |buf: &mut Vec<u8>, v: &str| {
                 buf.extend((v.len() as u64).to_le_bytes());
                 buf.extend(v.as_bytes());
             };

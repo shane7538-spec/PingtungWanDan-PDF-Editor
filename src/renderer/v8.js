@@ -662,7 +662,7 @@ function renderShapeEditor(pg, sh) {
     '<label>填色</label><input id="v8-sh-fill" type="color" value="' +
       esc(existing.fill || V8.rgbArrToHex(sh.fill)) + '"></div>' +
     '<div class="row"><label>線寬</label><input id="v8-sh-lw" type="number" step="0.5" value="' +
-      (existing.lineWidth != null ? existing.lineWidth : sh.lineWidth) + '"></div>' +
+      (Math.round(((existing.lineWidth != null ? existing.lineWidth : sh.lineWidth) || 0) * 100) / 100) + '"></div>' +
     '<div class="row"><label>移動 dx</label><input id="v8-sh-dx" type="number" value="' +
       (existing.dx || 0) + '"><label>dy</label><input id="v8-sh-dy" type="number" value="' +
       (existing.dy || 0) + '"></div>' +
@@ -678,35 +678,30 @@ function renderShapeEditor(pg, sh) {
      '<p class="hint">改色/線寬/移動隨選即時預覽；存檔寫入內容串流，原圖形真改寫，不是疊加註解。限制：Form XObject 內圖形、裁切路徑、圖層/混色效果不支援編輯。</p>';
   const setEdit = (edit, keepPane) => {
     B.pushHistory();
+    if (B.rememberVectorShape) B.rememberVectorShape(pg, sh);
     const prev = (pg.vectorEdits || []).find(e => e.index === sh.index) || {};
     pg.vectorEdits = (pg.vectorEdits || []).filter(e => e.index !== sh.index);
     if (edit) pg.vectorEdits.push(Object.assign({}, prev, edit, { index: sh.index }));
     B.markDirty();
-    if (B.selectVector) B.selectVector(B.pages.indexOf(pg), sh);
+    if (B.selectVector) B.selectVector(edit && edit.delete ? null : B.pages.indexOf(pg), edit && edit.delete ? null : sh);
     if (!keepPane) buildContentTreePane(B.pages.indexOf(pg));
     else if (B.drawOverlay) B.drawOverlay();
   };
-  const applyNow = () => {
-    const px = [...document.querySelectorAll('.v8-sh-px')];
-    const py = [...document.querySelectorAll('.v8-sh-py')];
-    const points = px.length
-      ? px.map((el, i) => [parseFloat(el.value) || 0, parseFloat(py[i].value) || 0])
-      : null;
-    const edit = {
-      stroke: $('#v8-sh-stroke').value,
-      fill: $('#v8-sh-fill').value,
-      lineWidth: parseFloat($('#v8-sh-lw').value) || sh.lineWidth,
-      dx: parseFloat($('#v8-sh-dx').value) || 0,
-      dy: parseFloat($('#v8-sh-dy').value) || 0
-    };
-    if (points) edit.points = points;
-    setEdit(edit, true);
+  const patchField = (patch) => {
+    setEdit(patch, true);
     B.status('向量形狀 ' + (sh.index + 1) + ' 已即時預覽，存檔時寫入內容串流');
   };
-  ['#v8-sh-stroke','#v8-sh-fill','#v8-sh-lw','#v8-sh-dx','#v8-sh-dy']
-    .forEach(sel => { const el = $(sel); if (el) el.addEventListener('change', applyNow); });
-  document.querySelectorAll('.v8-sh-px,.v8-sh-py')
-    .forEach(el => el.addEventListener('change', applyNow));
+  if ($('#v8-sh-stroke')) $('#v8-sh-stroke').addEventListener('change', e => patchField({ stroke: e.target.value }));
+  if ($('#v8-sh-fill')) $('#v8-sh-fill').addEventListener('change', e => patchField({ fill: e.target.value }));
+  if ($('#v8-sh-lw')) $('#v8-sh-lw').addEventListener('change', e => patchField({ lineWidth: parseFloat(e.target.value) || sh.lineWidth }));
+  if ($('#v8-sh-dx')) $('#v8-sh-dx').addEventListener('change', e => patchField({ dx: parseFloat(e.target.value) || 0 }));
+  if ($('#v8-sh-dy')) $('#v8-sh-dy').addEventListener('change', e => patchField({ dy: parseFloat(e.target.value) || 0 }));
+  document.querySelectorAll('.v8-sh-px,.v8-sh-py').forEach(el => el.addEventListener('change', () => {
+    const px = [...document.querySelectorAll('.v8-sh-px')];
+    const py = [...document.querySelectorAll('.v8-sh-py')];
+    const points = px.map((xEl, i) => [parseFloat(xEl.value) || 0, parseFloat(py[i].value) || 0]);
+    patchField({ points });
+  }));
   $('#v8-sh-delete').addEventListener('click', () => {
     setEdit({ delete: true });
     B.status('向量形狀 ' + (sh.index + 1) + ' 已標記刪除，另存時自內容串流移除');

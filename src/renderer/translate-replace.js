@@ -732,10 +732,9 @@ async function runTranslateReplace() {
     const sampleBg = (p) => {
       const pg0 = B.pages[p.page] || {};
       const canvas = bgByPage[p.page];
-      if (!canvas) return '#ffffff'; // 取不到底色也要遮原文，不可透明放任重疊
+      if (!canvas) return null; // #408 取不到底色不硬填白色
       const ctx = canvas.getContext('2d');
       const H = canvas.height;
-      const counts = new Map();
       const orc = p.origRect || p;
       /* CropBox 原點：renderPageToCanvas 是裁切後畫布，取樣座標先扣原點 */
       const dimsBg = (B.sources[pg0.src] && B.sources[pg0.src].dims &&
@@ -767,36 +766,26 @@ async function runTranslateReplace() {
         Math.min(2, Math.floor(orc.w / 6), Math.floor(orc.h / 6)));
       const x0 = Math.max(0, Math.floor(bx0 - oxBg) + inset), x1 = Math.min(canvas.width - 1, Math.ceil(bx1 - oxBg) - inset);
       const y0 = Math.max(0, Math.floor(H - (by1 - oyBg)) + inset), y1 = Math.min(H - 1, Math.ceil(H - (by0 - oyBg)) - inset);
-      if (x1 <= x0 || y1 <= y0) return '#ffffff';
+      if (x1 <= x0 || y1 <= y0) return null;
       let data;
       try { data = ctx.getImageData(x0, y0, x1 - x0 + 1, y1 - y0 + 1).data; }
-      catch (e) { return '#ffffff'; }
-      const W = x1 - x0 + 1;
-      for (let yy = 0; yy <= y1 - y0; yy += 2) for (let xx = 0; xx < W; xx += 2) {
-        if (!inPolys(x0 + xx + oxBg, oyBg + (H - (y0 + yy)))) continue;
-        const i = (yy * W + xx) * 4;
-        const r = data[i], g = data[i + 1], b = data[i + 2];
-        if (r < 40 && g < 40 && b < 40) continue; // 文字筆畫不算底色
-        const key = [r, g, b].map(v => Math.round(v / 8) * 8).join(',');
-        counts.set(key, (counts.get(key) || 0) + 1);
-      }
-      let best = null, bestN = 0;
-      counts.forEach((n, key) => { if (n > bestN) { bestN = n; best = key; } });
-      if (!best) return '#ffffff';
-      const [r, g, b] = best.split(',').map(Number);
-      if (r > 248 && g > 248 && b > 248) return '#ffffff'; // 白底逐行緊貼遮舊字，存檔真刪除後不畫
-      return '#' + [r, g, b].map(v => Math.min(255, v).toString(16).padStart(2, '0')).join('');
+      catch (e) { return null; }
+      const W = x1 - x0 + 1, HH = y1 - y0 + 1;
+      return Core.sampleDominantBg(data, W, HH, {
+        step: 2,
+        inMask: polys ? (xx, yy) => inPolys(x0 + xx + oxBg, oyBg + (H - (y0 + yy))) : null
+      });
     };
     applyPicks.forEach(p => {
       const plan = p.layout || { x: p.x, y: p.y, w: p.w, h: p.h,
         size: Core.fitFontSize(p.fontSize, p.translated, p.w, p.h, p.lineHeight),
         lineHeight: p.lineHeight || 1.3 };
       const orc = p.origRect || p;
-      /* 深底自動反白字（#306）：藍底白字標題列譯文寫死黑字會變
-         藍底黑字看不清；依取樣底色亮度決定字色。 */
-      const bg = sampleBg(p);
-      const bgRgb = /^#([0-9a-f]{6})$/i.test(bg)
-        ? [0, 2, 4].map(i => parseInt(bg.slice(1 + i, 3 + i), 16))
+      /* #408 深底含黑底自動反白字：譯文底色一律透明，取樣原底色僅用於
+         決定字色以及預覽/舊字刪不掉時緊貼遮原文，不再整塊貼白/灰塊。 */
+      const sampledBg = sampleBg(p);
+      const bgRgb = /^#([0-9a-f]{6})$/i.test(sampledBg || '')
+        ? [0, 2, 4].map(i => parseInt(sampledBg.slice(1 + i, 3 + i), 16))
         : [255, 255, 255];
       const lum = 0.299 * bgRgb[0] + 0.587 * bgRgb[1] + 0.114 * bgRgb[2];
       B.addAnnNoHistory({ type: 'textblock',
@@ -810,14 +799,12 @@ async function runTranslateReplace() {
            會讓字形歪斜（畫面正常、重開才歪）；粗體維持層級感。 */
         bold: !!p.bold || (p.fontSize || 0) >= 15, italic: false,
         fontFamily: 'jhenghei', cover: true,
-        bg, preserveBackground: p.source !== 'image',
+        bg: 'transparent', coverBg: sampledBg, preserveBackground: true,
         coverPolys: (p.coverPolys && p.coverPolys.length) ? p.coverPolys : null,
         origAngle: p.angle || 0,
         imageSource: p.source === 'image',
-        /* 白底貼合文字：逐行緊貼遮蓋，不用整塊框（遮分隔線/表格線/框線） */
-        coverRects: p.source === 'image'
-          ? [{ x: orc.x - 1, y: orc.y - 1, w: orc.w + 2, h: orc.h + 2 }]
-          : (p.lines && p.lines.length)
+        /* 緊貼原文逐行遮蓋（含圖片來源），不用整塊譯文框（不遮背景/分隔線/表格線） */
+        coverRects: (p.lines && p.lines.length)
           ? p.lines.map(l => {
               const cx = Math.max(orc.x, l.x);
               const cy = Math.max(orc.y, l.y - (l.size || p.fontSize) * 0.22);
@@ -826,6 +813,8 @@ async function runTranslateReplace() {
                 h: Math.max(0, Math.min(orc.y + orc.h,
                   l.y + (l.size || p.fontSize)) - cy) };
             }).filter(r => r.w > 0 && r.h > 0)
+          : p.source === 'image'
+          ? [{ x: orc.x - 1, y: orc.y - 1, w: orc.w + 2, h: orc.h + 2 }]
           : null,
         eraseRect: { x: orc.x, y: orc.y, w: orc.w, h: orc.h },
         origText: p.orig, translatedByAgent: true }, p.page); // 旗標名保留相容舊文件

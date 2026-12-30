@@ -170,9 +170,9 @@ app.whenReady().then(async () => {
     check('譯文 textblock 原地寫入', await ev(
       `window.AppBridge.pages[0].anns.some(a=>a.type==='textblock'&&a.text==='安全須知'&&a.translatedByAgent&&a.eraseRect)`));
     const warnAnn = await ev(`(()=>{const a=window.AppBridge.pages[0].anns.find(a=>a.type==='textblock'&&a.text.includes('警告'));
-      return a?{bg:a.bg,preserve:!!a.preserveBackground,erase:a.eraseRect,w:a.w,h:a.h}:null})()`);
-    check('警告框譯文底色取樣保留（非白底）', !!warnAnn && warnAnn.preserve &&
-      warnAnn.bg && warnAnn.bg !== '#ffffff' && warnAnn.bg !== 'transparent',
+      return a?{bg:a.bg,coverBg:a.coverBg,preserve:!!a.preserveBackground,erase:a.eraseRect,w:a.w,h:a.h}:null})()`);
+    check('警告框譯文底色透明且 coverBg 取樣保留（非白底，#408）', !!warnAnn && warnAnn.preserve &&
+      warnAnn.bg === 'transparent' && warnAnn.coverBg && warnAnn.coverBg !== '#ffffff',
       JSON.stringify(warnAnn));
     const cover = await ev(`(()=>{const a=window.AppBridge.pages[0].anns.find(a=>a.type==='textblock'&&a.text.includes('警告'));
       return a?{rects:a.coverRects,erase:a.eraseRect}:null})()`);

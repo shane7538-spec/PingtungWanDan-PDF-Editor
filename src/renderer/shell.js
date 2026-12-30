@@ -482,7 +482,20 @@
     new MutationObserver(() => { if (!aiDock.hidden) cancelAiHide(); })
       .observe(aiDock, { attributes: true, attributeFilter: ['hidden'] });
   }
-  $('#viewer-wrap').addEventListener('mousedown', hideAiDockAuto);
+  /* #411 點文件區改 document 捕獲階段 pointerdown：編輯文字 overlay 的 pointerdown
+     會 preventDefault＋stopPropagation 取消 mousedown，舊監聽收不掉未釘選面板 */
+  document.addEventListener('pointerdown', (e) => {
+    const vw = $('#viewer-wrap');
+    if (!vw || !vw.contains(e.target)) return;
+    if (aiDock && !aiDockPinned && !aiDock.hidden && !aiDock.contains(e.target)) {
+      const ae = document.activeElement;
+      if (ae && aiDock.contains(ae) && typeof ae.blur === 'function') ae.blur();
+      hideAiDockAuto();
+    }
+    if (!panePinned && !sidebar.classList.contains('pane-collapsed') && !sidebar.contains(e.target)) {
+      collapsePaneAuto();
+    }
+  }, true);
   /* 滑過左欄 AI 入口，浮動面板再浮出（不用點）；剛用點的開/關不要被滑過立刻重開 */
   $('#side-tabs').addEventListener('click', (e) => {
     if (e.isTrusted && e.target.closest('button[data-side="ai"]')) aiDockClickAt = Date.now();
@@ -519,7 +532,6 @@
   });
   window.__aiDockPin = { isPinned: () => aiDockPinned,
     setPinned: (v) => { aiDockPinned = !!v; cancelAiHide(); applyAiDockPin(); } };
-  $('#viewer-wrap').addEventListener('mousedown', collapsePaneAuto);
   /* 未釘選：滑鼠移開左欄＋浮動窗格就自動收合；正在窗格裡打字（搜尋等）不收合，
      焦點離開窗格才收合。滑過左欄圖示，浮動窗格再浮出（不用點）。 */
   sidebar.addEventListener('mouseenter', () => {

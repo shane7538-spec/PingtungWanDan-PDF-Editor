@@ -166,6 +166,11 @@ function commitEditor(save) {
     Math.abs(ed.currentRect.width - ed.origRect.width) > 0.5;
   if (text === ed.origText && !rectMoved &&
       JSON.stringify(ed.style) === ed.origStyle) {
+    if (ed.ann && B.selectedId !== ed.ann.id) {
+      B.selectedId = ed.ann.id;
+      if (B.multiSel) B.multiSel.clear();
+      if (B.updateProps) B.updateProps();
+    }
     B.drawOverlay();
     return;
   }
@@ -186,6 +191,8 @@ function commitEditor(save) {
     fontFamily: ed.style.fontFamily, cover: ed.cover,
     lineSpacing: ed.style.lineHeight,
     bg: ed.style.bg, // 浮動工具列背景色/透明，隨選即時、存檔保留
+    coverBg: (ed.preserveBackground && !ed.bgTouched)
+      ? (ed.sampledCoverBg || (ed.ann && ed.ann.coverBg) || null) : null,
     preserveBackground: !!(ed.preserveBackground && !ed.bgTouched),
     coverRects: (ed.preserveBackground && !ed.bgTouched) ? ed.coverRects : null,
     borderColor: ed.style.borderColor, // null/'none'=無邊框，hex=邊框色
@@ -208,19 +215,37 @@ function commitEditor(save) {
     if (!text && ed.cover === false) {
       // 自己新增的文字框清空 = 刪掉它
       pg.anns = pg.anns.filter(a => a.id !== ed.ann.id);
+      if (B.selectedId === ed.ann.id) B.selectedId = null;
+      if (B.multiSel) B.multiSel.delete(ed.ann.id);
       B.status('文字區塊已刪除');
     } else {
       // 覆蓋原文的區塊清空 = 原文被遮掉（刪除生效），保留空區塊
       Object.assign(ed.ann, data);
+      if (text) {
+        B.selectedId = ed.ann.id;
+        if (B.multiSel) B.multiSel.clear();
+      } else {
+        if (B.selectedId === ed.ann.id) B.selectedId = null;
+        if (B.multiSel) B.multiSel.delete(ed.ann.id);
+      }
       B.status(text ? '文字已更新（另存時舊字真移除）' : '原文區塊已刪除（另存時舊字真移除）');
     }
   } else if (text || ed.cover) {
     // 原文區塊被清空也要建立空的遮蓋區塊，否則「刪掉這段字」毫無作用
-    pg.anns.push(Object.assign({ id: B.newId() }, data));
+    const created = Object.assign({ id: B.newId() }, data);
+    pg.anns.push(created);
+    if (text) {
+      B.selectedId = created.id;
+      if (B.multiSel) B.multiSel.clear();
+    } else {
+      B.selectedId = null;
+      if (B.multiSel) B.multiSel.clear();
+    }
     B.status(text ? '文字區塊已編輯（另存時舊字真移除）' : '原文區塊已刪除（另存時舊字真移除）');
   }
   B.buildAnnotList();
   B.drawOverlay();
+  if (B.updateProps) B.updateProps();
   if (ed.onCommit) ed.onCommit(ed.pageIdx);
 }
 
@@ -439,9 +464,9 @@ function openEditor(block, opts) {
     editor.currentRect = { left: parseFloat(wrap.style.left), top: parseFloat(wrap.style.top),
       width: wrap.offsetWidth, height: Math.max(wrap.offsetHeight, r.height) };
   };
-  /* 編輯/覆蓋原文底色取樣：警告框/表格/圖片上編字不再整塊白底遮圖；
-     使用者手動改背景色後以使用者選擇為準（bgTouched）。 */
-  if (editor.preserveBackground && !(block.ann && block.ann.bg) && B.renderPageToCanvas) {
+  /* #408 編輯/覆蓋原文底色取樣（含黑底／深色）：警告框/深底/表格/圖片上編字不再
+     跳過深色像素而誤貼白灰塊；使用者手動改背景色後以使用者選擇為準（bgTouched）。 */
+  if (editor.preserveBackground && !(block.ann && (block.ann.coverBg || (block.ann.bg && block.ann.bg !== 'transparent'))) && B.renderPageToCanvas) {
     const edRef = editor;
     B.renderPageToCanvas(B.pages[pageIdx], 1).then(({ canvas }) => {
       if (editor !== edRef || edRef.bgTouched) return;
@@ -450,18 +475,35 @@ function openEditor(block, opts) {
       const y0 = Math.max(0, Math.floor(H - (block.y + block.h))), y1 = Math.min(H - 1, Math.ceil(H - block.y));
       if (x1 <= x0 || y1 <= y0) return;
       const data = ctx.getImageData(x0, y0, x1 - x0 + 1, y1 - y0 + 1).data;
-      const W = x1 - x0 + 1, counts = new Map();
-      for (let yy = 0; yy <= y1 - y0; yy += 2) for (let xx = 0; xx < W; xx += 2) {
-        const i = (yy * W + xx) * 4, r = data[i], g = data[i + 1], b = data[i + 2];
-        if (r < 40 && g < 40 && b < 40) continue;
-        const key = [r, g, b].map(v => Math.round(v / 8) * 8).join(',');
-        counts.set(key, (counts.get(key) || 0) + 1);
+      const W = x1 - x0 + 1, HH = y1 - y0 + 1;
+      let sampled = null;
+      if (window.TranslateReplaceCore && window.TranslateReplaceCore.sampleDominantBg) {
+        sampled = window.TranslateReplaceCore.sampleDominantBg(data, W, HH, { step: 2 });
+      } else {
+        const counts = new Map();
+        for (let yy = 0; yy < HH; yy += 2) for (let xx = 0; xx < W; xx += 2) {
+          const i = (yy * W + xx) * 4;
+          if (data[i + 3] < 128) continue;
+          const key = [data[i], data[i + 1], data[i + 2]].map(v => Math.min(255, Math.round(v / 8) * 8)).join(',');
+          counts.set(key, (counts.get(key) || 0) + 1);
+        }
+        let best = null, bestN = 0;
+        counts.forEach((n, key) => { if (n > bestN) { bestN = n; best = key; } });
+        if (best) sampled = '#' + best.split(',').map(v => Math.min(255, Number(v)).toString(16).padStart(2, '0')).join('');
       }
-      let best = null, bestN = 0;
-      counts.forEach((n, key) => { if (n > bestN) { bestN = n; best = key; } });
-      if (!best) return;
-      style.bg = '#' + best.split(',').map(v =>
-        Math.min(255, Number(v)).toString(16).padStart(2, '0')).join('');
+      if (!sampled) return;
+      edRef.sampledCoverBg = sampled;
+      edRef.coverBg = sampled;
+      if (edRef.coverEl) edRef.coverEl.style.background = sampled;
+      style.bg = sampled;
+      if (!block.ann && window.TranslateReplaceCore && window.TranslateReplaceCore.contrastTextColor) {
+        const contrast = window.TranslateReplaceCore.contrastTextColor(sampled);
+        if (contrast === '#ffffff' && style.color === '#000000') {
+          style.color = '#ffffff';
+          const cIn = toolbar.querySelector('.te-color');
+          if (cIn) cIn.value = '#ffffff';
+        }
+      }
       edRef.origStyle = JSON.stringify(style);
       applyStyle();
     }).catch(() => {});
@@ -589,6 +631,15 @@ function openEditor(block, opts) {
   }
   if (!placed && sel && el.firstChild) {
     try { sel.collapse(el.firstChild, 0); } catch (e) { /* ignore */ }
+  }
+  if (block.ann) {
+    B.selectedId = block.ann.id;
+    if (B.multiSel) B.multiSel.clear();
+    if (B.updateProps) B.updateProps();
+  } else if (B.selectedId != null) {
+    B.selectedId = null;
+    if (B.multiSel) B.multiSel.clear();
+    if (B.updateProps) B.updateProps();
   }
   scrollKeep.forEach(({ elm, l, t }) => { elm.scrollLeft = l; elm.scrollTop = t; });
   B.status('原地編輯中：直接打字修改，文字自動換行；Esc 或點外面完成');

@@ -10,7 +10,7 @@ const css = read('src/renderer/styles.css');
 const te = read('src/renderer/textedit.js');
 const ux = read('src/renderer/ux.js');
 check('#main 為定位基準', /#main\{position:relative\}/.test(css));
-check('屬性視窗浮動右側全高', /#props\{position:absolute;top:0;right:0;bottom:0;z-index:60/.test(css));
+check('屬性視窗浮動右側全高且層級高於浮動 AI 面板（#411）', /#props\{position:absolute;top:0;right:0;bottom:0;z-index:68/.test(css));
 check('屬性視窗有浮動陰影', /#props\{position:absolute[^}]*box-shadow:-10px 0 28px/.test(css));
 check('圖片編輯面板浮動右側全高',
   /#ie-main\{position:relative\}/.test(css) &&

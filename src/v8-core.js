@@ -600,6 +600,28 @@
       m[0] * n2[4] + m[2] * n2[5] + m[4], m[1] * n2[4] + m[3] * n2[5] + m[5]];
   }
   var IDENT = [1, 0, 0, 1, 0, 0];
+  function ctmScale(m) {
+    if (!m || m.length < 4) return 1;
+    var sx = Math.hypot(m[0], m[1]), sy = Math.hypot(m[2], m[3]);
+    var sc = (sx + sy) / 2;
+    return sc > 1e-9 ? sc : 1;
+  }
+  function isIdentityMat(m) {
+    return !m || (Math.abs(m[0] - 1) < 1e-6 && Math.abs(m[1]) < 1e-6 &&
+      Math.abs(m[2]) < 1e-6 && Math.abs(m[3] - 1) < 1e-6 &&
+      Math.abs(m[4]) < 1e-6 && Math.abs(m[5]) < 1e-6);
+  }
+  function invMat(m) {
+    var det = m[0] * m[3] - m[1] * m[2];
+    if (Math.abs(det) <= 1e-12) return null;
+    return [
+      m[3] / det, -m[1] / det,
+      -m[2] / det, m[0] / det,
+      (m[2] * m[5] - m[3] * m[4]) / det,
+      (m[1] * m[4] - m[0] * m[5]) / det
+    ];
+  }
+  function fmtMat(v) { return Math.round(v * 1e6) / 1e6; }
   function parseVectorPaths(content) {
     var s = String(content || '');
     var toks = tokenizeContent(s);
@@ -665,11 +687,20 @@
             var closed = path.segments.some(function (seg) { return seg.op === 'h' || seg.op === 're'; }) ||
               ['s', 'b', 'b*'].indexOf(t.value) >= 0;
             var kind = classifyPath(path.segments, closed);
+            // #406 線寬與虛線依 CTM 換算為頁面有效 pt，避免 CAD 縮放座標導致線寬放大成粗藍線
+            var sc = ctmScale(ctm);
+            var effLw = Math.round(lineWidth * sc * 10000) / 10000;
+            var effDash = dash ? {
+              array: dash.array.map(function (v) { return Math.round(v * sc * 10000) / 10000; }),
+              phase: Math.round(dash.phase * sc * 10000) / 10000
+            } : null;
             shapes.push({
               index: shapes.length, kind: kind, segments: path.segments,
               points: pts, closed: closed, hasClip: !!path.hasClip,
               bbox: [minx, miny, Math.max.apply(null, xs) - minx, Math.max.apply(null, ys) - miny],
-              stroke: stroke.slice(), fill: fill.slice(), lineWidth: lineWidth, dash: dash, cap: cap, join: join,
+              stroke: stroke.slice(), fill: fill.slice(),
+              lineWidth: effLw, dash: effDash, cap: cap, join: join,
+              ctm: ctm.slice(),
               paint: ['S', 's'].indexOf(t.value) >= 0 ? 'stroke'
                 : ['f', 'F', 'f*'].indexOf(t.value) >= 0 ? 'fill' : 'fillStroke',
               paintOp: t.value, start: path.start, end: t.end
@@ -706,7 +737,8 @@
       return Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0');
     }).join('');
   }
-  /* 依編輯重生路徑運算子（絕對座標，q…Q 包覆）。
+  /* 依編輯重生路徑運算子（絕對座標，q…Q 包覆；非單位 CTM 時先乘反矩陣重置 CTM，
+     確保絕對座標、線寬與虛線不被外層 CTM 二次變換，#406）。
      edit: {delete, stroke:'#rrggbb', fill:'#rrggbb', lineWidth, dx, dy,
             points:[[x,y],...]（取代 m/l/re 端點，依序）} */
   function regenerateShape(shape, edit) {
@@ -729,6 +761,10 @@
       return fmtNum(x + dx) + ' ' + fmtNum(y + dy);
     };
     var out = ['q'];
+    if (shape.ctm && !isIdentityMat(shape.ctm)) {
+      var inv = invMat(shape.ctm);
+      if (inv) out.push(inv.map(fmtMat).join(' ') + ' cm');
+    }
     if (shape.paint !== 'fill') out.push(stroke.map(fmtNum).join(' ') + ' RG');
     if (shape.paint !== 'stroke') out.push(fill.map(fmtNum).join(' ') + ' rg');
     out.push(fmtNum(lw) + ' w');

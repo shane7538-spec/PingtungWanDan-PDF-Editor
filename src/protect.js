@@ -61,7 +61,7 @@ async function signPdfBytes(bytes, opts) {
   const { pdflibAddPlaceholder } = require('@signpdf/placeholder-pdf-lib');
   const { P12Signer } = require('@signpdf/signer-p12');
   const signpdf = require('@signpdf/signpdf').default;
-  const doc = await PDFDocument.load(bytes);
+  const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
   pdflibAddPlaceholder({
     pdfDoc: doc,
     reason: opts.reason || '文件簽署',

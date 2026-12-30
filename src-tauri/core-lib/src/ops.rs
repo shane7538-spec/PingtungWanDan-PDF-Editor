@@ -7,7 +7,6 @@
 //! 無外部 crate 依賴（手寫最小 JSON 擷取），與原 sidecar 相同。
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
 
 // ISO/IEC 15417 Code 128 symbol patterns (values 0..=106), same standard
 // table as ../src/barcode.js CODE128_BARS. Each entry is the 11-module
@@ -231,6 +230,32 @@ fn tokenize_content(content: &str) -> Vec<String> {
     toks
 }
 
+fn ctm_scale(m: [f64; 6]) -> f64 {
+    let sx = m[0].hypot(m[1]);
+    let sy = m[2].hypot(m[3]);
+    let sc = (sx + sy) / 2.0;
+    if sc > 1e-9 { sc } else { 1.0 }
+}
+
+fn is_identity_mat(m: [f64; 6]) -> bool {
+    (m[0] - 1.0).abs() < 1e-6 && m[1].abs() < 1e-6 &&
+    m[2].abs() < 1e-6 && (m[3] - 1.0).abs() < 1e-6 &&
+    m[4].abs() < 1e-6 && m[5].abs() < 1e-6
+}
+
+fn inv_mat(m: [f64; 6]) -> Option<[f64; 6]> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det.abs() <= 1e-12 { return None; }
+    Some([
+        m[3] / det,
+        -m[1] / det,
+        -m[2] / det,
+        m[0] / det,
+        (m[2] * m[5] - m[3] * m[4]) / det,
+        (m[1] * m[4] - m[0] * m[5]) / det,
+    ])
+}
+
 fn parse_vector_shapes(content: &str) -> Vec<Shape> {
     let toks = tokenize_content(content);
     let mut shapes = Vec::new();
@@ -295,10 +320,11 @@ fn parse_vector_shapes(content: &str) -> Vec<Shape> {
                         "f" | "F" | "f*" => "fill",
                         _ => "fillStroke",
                     };
+                    let eff_lw = (line_width * ctm_scale(ctm) * 10000.0).round() / 10000.0;
                     shapes.push(Shape {
                         points: path.clone(),
                         closed: closed || matches!(tok.as_str(), "s" | "b" | "b*"),
-                        stroke, fill, line_width, paint: paint.to_string(),
+                        stroke, fill, line_width: eff_lw, paint: paint.to_string(),
                     });
                 }
                 path.clear(); closed = false;
@@ -426,9 +452,13 @@ fn modules_json(modules: &[u8]) -> String {
 #[derive(Clone, Debug)]
 struct Seg { op: String, pts: Vec<(f64, f64)> }
 #[derive(Clone, Debug)]
+struct Dash { array: Vec<f64>, phase: f64 }
+#[derive(Clone, Debug)]
 struct PathShape {
-    segments: Vec<Seg>, closed: bool,
+    segments: Vec<Seg>,
+    bbox: [f64; 4],
     stroke: [f64; 3], fill: [f64; 3], line_width: f64,
+    dash: Option<Dash>, cap: i32, join: i32, ctm: [f64; 6],
     paint: String, paint_op: String, start: usize, end: usize,
 }
 fn tokenize_offsets(content: &str) -> Vec<(String, usize, usize)> {
@@ -476,8 +506,9 @@ fn parse_paths(content: &str) -> Vec<PathShape> {
     let mut shapes = Vec::new();
     let mut operands: Vec<(String, usize, usize)> = Vec::new();
     let mut ctm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    let mut stack: Vec<([f64; 6], [f64; 3], [f64; 3], f64)> = Vec::new();
+    let mut stack: Vec<([f64; 6], [f64; 3], [f64; 3], f64, Option<Dash>, i32, i32)> = Vec::new();
     let (mut stroke, mut fill, mut line_width) = ([0.0; 3], [0.0; 3], 1.0);
+    let (mut dash, mut cap, mut join): (Option<Dash>, i32, i32) = (None, 0, 0);
     let mut path: Option<(Vec<Seg>, usize)> = None;
     let xf = |ctm: [f64; 6], x: f64, y: f64| (ctm[0] * x + ctm[2] * y + ctm[4], ctm[1] * x + ctm[3] * y + ctm[5]);
     for (tok, tstart, tend) in &toks {
@@ -492,14 +523,25 @@ fn parse_paths(content: &str) -> Vec<PathShape> {
         };
         let op_start = operands.first().map(|o| o.1).unwrap_or(*tstart);
         match tok.as_str() {
-            "q" => stack.push((ctm, stroke, fill, line_width)),
-            "Q" => if let Some((c, s2, f2, w)) = stack.pop() { ctm = c; stroke = s2; fill = f2; line_width = w; },
+            "q" => stack.push((ctm, stroke, fill, line_width, dash.clone(), cap, join)),
+            "Q" => if let Some((c, s2, f2, w, d2, cp, jn)) = stack.pop() {
+                ctm = c; stroke = s2; fill = f2; line_width = w; dash = d2; cap = cp; join = jn;
+            },
             "cm" => { let m = last(6); if m.len() == 6 {
                 ctm = [m[0]*ctm[0]+m[1]*ctm[2], m[0]*ctm[1]+m[1]*ctm[3],
                        m[2]*ctm[0]+m[3]*ctm[2], m[2]*ctm[1]+m[3]*ctm[3],
                        m[4]*ctm[0]+m[5]*ctm[2]+ctm[4], m[4]*ctm[1]+m[5]*ctm[3]+ctm[5]];
             } }
             "w" => { let p = last(1); if p.len() == 1 { line_width = p[0]; } }
+            "d" => {
+                if !nums.is_empty() {
+                    dash = Some(Dash { array: nums[..nums.len() - 1].to_vec(), phase: nums[nums.len() - 1] });
+                } else {
+                    dash = None;
+                }
+            }
+            "J" => { let p = last(1); if p.len() == 1 { cap = p[0] as i32; } }
+            "j" => { let p = last(1); if p.len() == 1 { join = p[0] as i32; } }
             "RG" => { let p = last(3); if p.len() == 3 { stroke = [p[0], p[1], p[2]]; } }
             "rg" => { let p = last(3); if p.len() == 3 { fill = [p[0], p[1], p[2]]; } }
             "G" => { let p = last(1); if p.len() == 1 { stroke = [p[0]; 3]; } }
@@ -547,10 +589,25 @@ fn parse_paths(content: &str) -> Vec<PathShape> {
                             "f" | "F" | "f*" => "fill",
                             _ => "fillStroke",
                         };
-                        let closed = segments.iter().any(|s| s.op == "h" || s.op == "re")
-                            || matches!(tok.as_str(), "s" | "b" | "b*");
+                        let (mut minx, mut maxx, mut miny, mut maxy) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                        for seg in &segments {
+                            for &(x, y) in &seg.pts {
+                                if x < minx { minx = x; }
+                                if x > maxx { maxx = x; }
+                                if y < miny { miny = y; }
+                                if y > maxy { maxy = y; }
+                            }
+                        }
+                        let bbox = if minx.is_finite() { [minx, miny, maxx - minx, maxy - miny] } else { [0.0; 4] };
+                        let sc = ctm_scale(ctm);
+                        let eff_lw = (line_width * sc * 10000.0).round() / 10000.0;
+                        let eff_dash = dash.as_ref().map(|d| Dash {
+                            array: d.array.iter().map(|v| (v * sc * 10000.0).round() / 10000.0).collect(),
+                            phase: (d.phase * sc * 10000.0).round() / 10000.0,
+                        });
                         shapes.push(PathShape {
-                            segments, closed, stroke, fill, line_width,
+                            segments, bbox, stroke, fill, line_width: eff_lw,
+                            dash: eff_dash, cap, join, ctm,
                             paint: paint.into(), paint_op: tok.clone(),
                             start, end: *tend,
                         });
@@ -626,6 +683,7 @@ fn rewrite_vector_shapes(content: &str, line: &str) -> (String, usize) {
     let chars: Vec<char> = content.chars().collect();
     let mut ranges: Vec<(usize, usize, String)> = Vec::new();
     let fmt = |v: f64| format!("{:.2}", v);
+    let fmt_mat = |v: f64| format!("{:.6}", v);
     for (idx, obj) in &edits {
         let sh = match shapes.get(*idx) { Some(s) => s, None => continue };
         if obj.contains("\"delete\":true") || obj.contains("\"delete\": true") {
@@ -637,7 +695,18 @@ fn rewrite_vector_shapes(content: &str, line: &str) -> (String, usize) {
         let lw = json_number_field(obj, "lineWidth").unwrap_or(sh.line_width);
         let dx = json_number_field(obj, "dx").unwrap_or(0.0);
         let dy = json_number_field(obj, "dy").unwrap_or(0.0);
+        let sx = json_number_field(obj, "scaleX").unwrap_or(1.0);
+        let sy = json_number_field(obj, "scaleY").unwrap_or(1.0);
+        let (ox, oy) = (sh.bbox[0], sh.bbox[1]);
         let mut out = vec!["q".to_string()];
+        // #406 非單位 CTM 時先乘反矩陣重置 CTM，確保絕對座標、線寬與虛線不被二次變換
+        if !is_identity_mat(sh.ctm) {
+            if let Some(inv) = inv_mat(sh.ctm) {
+                out.push(format!("{} {} {} {} {} {} cm",
+                    fmt_mat(inv[0]), fmt_mat(inv[1]), fmt_mat(inv[2]),
+                    fmt_mat(inv[3]), fmt_mat(inv[4]), fmt_mat(inv[5])));
+            }
+        }
         if sh.paint != "fill" {
             out.push(format!("{} {} {} RG", fmt(stroke[0]), fmt(stroke[1]), fmt(stroke[2])));
         }
@@ -645,17 +714,26 @@ fn rewrite_vector_shapes(content: &str, line: &str) -> (String, usize) {
             out.push(format!("{} {} {} rg", fmt(fill[0]), fmt(fill[1]), fmt(fill[2])));
         }
         out.push(format!("{} w", fmt(lw)));
+        if let Some(ref d) = sh.dash {
+            let arr: Vec<String> = d.array.iter().map(|v| fmt(*v)).collect();
+            out.push(format!("[{}] {} d", arr.join(" "), fmt(d.phase)));
+        }
+        if sh.cap != 0 { out.push(format!("{} J", sh.cap)); }
+        if sh.join != 0 { out.push(format!("{} j", sh.join)); }
         // v10：edit.points 依序取代各段端點（與 JS regenerateShape 同規格）
         let edit_points = json_points_field(obj);
         let mut point_idx = 0usize;
-        let mut pt = |p: &(f64, f64), point_idx: &mut usize| -> String {
+        let pt = |p: &(f64, f64), point_idx: &mut usize| -> String {
+            let use_scale = edit_points.is_empty();
             let q = if *point_idx < edit_points.len() {
                 edit_points[*point_idx]
             } else {
                 *p
             };
             *point_idx += 1;
-            format!("{} {}", fmt(q.0 + dx), fmt(q.1 + dy))
+            let x = if use_scale { ox + (q.0 - ox) * sx } else { q.0 };
+            let y = if use_scale { oy + (q.1 - oy) * sy } else { q.1 };
+            format!("{} {}", fmt(x + dx), fmt(y + dy))
         };
         for seg in &sh.segments {
             if seg.op == "h" { out.push("h".into()); continue; }
@@ -847,6 +925,33 @@ mod tests {
         assert_eq!(shapes[0].segments[0].pts[0], (10.0, 20.0));
         assert_eq!(shapes[0].segments[1].pts[0], (30.0, 40.0));
         assert_eq!(shapes[0].segments[2].pts[0], (50.0, 60.0));
+    }
+
+    #[test]
+    fn rewrite_vector_shapes_ctm_scaled_cad() {
+        // #406 CAD 縮放 CTM (0.05)：原始線寬 20 → 有效線寬 1pt，移動改寫重置 CTM 不被二次縮放
+        let content = "q 0.05 0 0 0.05 10 20 cm 20 w [40 20] 0 d 0 0 1 RG 1000 1000 m 3000 1000 l S 1000 2000 m 3000 2000 l S Q";
+        let parsed = parse_paths(content);
+        assert_eq!(parsed.len(), 2);
+        assert!((parsed[0].line_width - 1.0).abs() < 1e-4, "lw={}", parsed[0].line_width);
+        let d = parsed[0].dash.as_ref().expect("dash");
+        assert!((d.array[0] - 2.0).abs() < 1e-4 && (d.array[1] - 1.0).abs() < 1e-4);
+        assert!((parsed[0].segments[0].pts[0].0 - 60.0).abs() < 1e-4);
+        assert!((parsed[0].segments[0].pts[0].1 - 70.0).abs() < 1e-4);
+
+        let (out, applied) = rewrite_vector_shapes(content,
+            r##"{"edits":[{"index":0,"dx":25,"dy":-10,"stroke":"#ff0000","lineWidth":2.5}]}"##);
+        assert_eq!(applied, 1);
+        let reparsed = parse_paths(&out);
+        assert_eq!(reparsed.len(), 2);
+        assert!((reparsed[0].segments[0].pts[0].0 - 85.0).abs() < 0.05, "x0={}", reparsed[0].segments[0].pts[0].0);
+        assert!((reparsed[0].segments[0].pts[0].1 - 60.0).abs() < 0.05, "y0={}", reparsed[0].segments[0].pts[0].1);
+        assert!((reparsed[0].line_width - 2.5).abs() < 0.05, "lw={}", reparsed[0].line_width);
+        assert!((reparsed[0].stroke[0] - 1.0).abs() < 0.02);
+        // 第二條未編輯線條維持外層 CTM，位置與線寬不變
+        assert!((reparsed[1].segments[0].pts[0].0 - 60.0).abs() < 0.05);
+        assert!((reparsed[1].segments[0].pts[0].1 - 120.0).abs() < 0.05);
+        assert!((reparsed[1].line_width - 1.0).abs() < 0.05);
     }
 
     #[test]

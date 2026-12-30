@@ -122,6 +122,65 @@ app.whenReady().then(async () => { const errors=[]; try {
   ok(!afterImg.propsHidden && afterImg.pos === 'absolute', '點圖片屬性視窗浮動出現');
   ok(afterImg.wrapW === preImg.wrapW, '圖片屬性不擠壓頁面 ' + preImg.wrapW + '→' + afterImg.wrapW);
 
+  /* #411：AI 面板未釘選開著，用編輯文字點既有文字區塊：AI 收合、屬性不被蓋住且顯示該區塊 */
+  await js(`(()=>{const B=window.AppBridge;B.selectedId=null;B.multiSel.clear();B.updateProps();
+    window.__aiDockPin.setPinned(false);
+    const d=document.getElementById('ai-dock');d.hidden=false;
+    B.setTool('edittext');})()`);
+  await sleep(400);
+  const pt2 = await js(`(()=>{const b=document.getElementById('page-holder').getBoundingClientRect();
+    const s=window.AppBridge.scale;return {x:b.left+300*s,y:b.top+(792-420)*s}})()`);
+  await clickAt(pt2.x, pt2.y);
+  await sleep(350);
+  const after411Existing = await js(`(()=>{
+    const p=document.getElementById('props'), d=document.getElementById('ai-dock');
+    const pr=p.getBoundingClientRect();
+    const hit=document.elementFromPoint(pr.left+pr.width/2, pr.top+80);
+    const ta=document.getElementById('prop-text');
+    return { aiHidden: d.hidden, propsHidden: p.hidden, propsHit: !!(hit && p.contains(hit)),
+      propText: ta ? ta.value : '', editorOpen: !!document.querySelector('.te-editor') };
+  })()`);
+  ok(after411Existing.aiHidden, '#411 編輯文字點文件區：未釘選 AI 面板自動收合');
+  ok(!after411Existing.propsHidden && after411Existing.propsHit,
+    '#411 編輯既有文字中：右側屬性視窗出現且不被 AI 面板蓋住');
+  ok(after411Existing.propText === '編輯我',
+    '#411 編輯既有文字中：屬性視窗顯示該區塊文字（' + after411Existing.propText + '）');
+  await js(`window.TextEdit && window.TextEdit.commitEditor(true)`);
+  await sleep(250);
+
+  /* #411：編輯原文完成後屬性視窗顯示編輯後文字、不消失 */
+  await js(`(()=>{const w=document.getElementById('viewer-wrap');w.scrollLeft=0;w.scrollTop=0;})()`);
+  await sleep(300);
+  const rawPt = await js(`(()=>{const b=document.getElementById('page-holder').getBoundingClientRect();
+    const s=window.AppBridge.scale;return {x:b.left+90*s,y:b.top+(792-745)*s}})()`);
+  await clickAt(rawPt.x, rawPt.y);
+  await sleep(350);
+  await js(`(()=>{const e=document.querySelector('.te-editor'); if(e) e.innerText='Edited raw text';})()`);
+  win.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+  win.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+  await sleep(350);
+  const after411Raw = await js(`(()=>{
+    const p=document.getElementById('props'), ta=document.getElementById('prop-text');
+    return { propsHidden: p.hidden, propText: ta ? ta.value : '', selectedId: window.AppBridge.selectedId };
+  })()`);
+  ok(!after411Raw.propsHidden && after411Raw.propText === 'Edited raw text',
+    '#411 編輯原文完成：屬性視窗顯示編輯後文字不消失（' + after411Raw.propText + '）');
+
+  /* #411：刪除文字區塊時清除選取並隱藏屬性視窗 */
+  await clickAt(rawPt.x, rawPt.y);
+  await sleep(300);
+  const delPt = await js(`(()=>{const b=document.querySelector('.te-del');
+    if(!b) return null; const r=b.getBoundingClientRect();
+    return {x:r.left+r.width/2,y:r.top+r.height/2}})()`);
+  ok(!!delPt, '#411 編輯工具列有刪除鈕');
+  if (delPt) {
+    await clickAt(delPt.x, delPt.y);
+    await sleep(300);
+    const after411Del = await js(`({propsHidden:document.getElementById('props').hidden,selectedId:window.AppBridge.selectedId})`);
+    ok(after411Del.propsHidden && after411Del.selectedId == null, '#411 刪除後清除選取並隱藏屬性視窗');
+  }
+  await js(`window.__aiDockPin.setPinned(true)`);
+
   ok(errors.length === 0, 'console error 0' + (errors.length ? '：' + errors[0] : ''));
   console.log(`ui-floating-props: ${pass} pass, ${fail} fail`);
   app.exit(fail ? 1 : 0);

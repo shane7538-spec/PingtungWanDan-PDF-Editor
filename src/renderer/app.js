@@ -1094,21 +1094,70 @@ function shapeHitTest(sh, px, py, tol) { return shapeHitDistance(sh, px, py) <= 
 function vectorEditOf(pg, index) {
   return ((pg && pg.vectorEdits) || []).find(e => e.index === index) || {};
 }
+function isVectorEdited(edit) {
+  return !!(edit && (edit.delete || edit.dx || edit.dy ||
+    (edit.scaleX != null && Math.abs(edit.scaleX - 1) > 1e-6) ||
+    (edit.scaleY != null && Math.abs(edit.scaleY - 1) > 1e-6) ||
+    (edit.points && edit.points.length) ||
+    edit.stroke || edit.fill || edit.lineWidth != null));
+}
 function vectorBBox(shape, edit) {
   const [x, y, w, h] = shape.bbox || [0, 0, 0, 0];
   const e = edit || {};
+  if (e.points && e.points.length) {
+    const xs = e.points.map(p => p[0] + (e.dx || 0));
+    const ys = e.points.map(p => p[1] + (e.dy || 0));
+    const minx = Math.min(...xs), maxx = Math.max(...xs);
+    const miny = Math.min(...ys), maxy = Math.max(...ys);
+    return { x: minx, y: miny, w: Math.max(0.1, maxx - minx), h: Math.max(0.1, maxy - miny) };
+  }
   return { x: x + (e.dx || 0), y: y + (e.dy || 0),
     w: Math.max(0.1, w * (e.scaleX != null ? e.scaleX : 1)),
     h: Math.max(0.1, h * (e.scaleY != null ? e.scaleY : 1)) };
 }
+const editedVectorShapes = new WeakMap();
+function rememberVectorShape(pg, shape) {
+  if (!pg || !shape) return;
+  let m = editedVectorShapes.get(pg);
+  if (!m) { m = new Map(); editedVectorShapes.set(pg, m); }
+  m.set(shape.index, shape);
+}
+function getVectorShape(pg, index) {
+  if (!pg) return null;
+  const m = editedVectorShapes.get(pg);
+  if (m && m.has(index)) return m.get(index);
+  const prefix = pg.src + ':' + pg.srcIndex + ':';
+  for (const [k, shapes] of vectorShapeCache.entries()) {
+    if (k.startsWith(prefix) && shapes && shapes[index]) return shapes[index];
+  }
+  return null;
+}
 function applyVectorEdit(pageIdx, shape, patch) {
   const pg = pages[pageIdx]; if (!pg || !shape) return null;
+  rememberVectorShape(pg, shape);
   const cur = vectorEditOf(pg, shape.index);
   const next = Object.assign({}, cur, patch, { index: shape.index });
   pg.vectorEdits = (pg.vectorEdits || []).filter(e => e.index !== shape.index);
   pg.vectorEdits.push(next);
   markDirty();
   return next;
+}
+function transformedShapeForHit(sh, edit) {
+  if (!isVectorEdited(edit)) return sh;
+  const sx = edit.scaleX != null ? edit.scaleX : 1, sy = edit.scaleY != null ? edit.scaleY : 1;
+  const ox = sh.bbox ? sh.bbox[0] : 0, oy = sh.bbox ? sh.bbox[1] : 0;
+  const dx = edit.dx || 0, dy = edit.dy || 0;
+  let ptIdx = 0;
+  const xf = p => {
+    const q = (edit.points && ptIdx < edit.points.length) ? edit.points[ptIdx] : p;
+    ptIdx++;
+    if (edit.points) return [q[0] + dx, q[1] + dy];
+    return [ox + (p[0] - ox) * sx + dx, oy + (p[1] - oy) * sy + dy];
+  };
+  const segs = (sh.segments || []).map(seg =>
+    ({ op: seg.op, pts: (seg.pts || []).map(xf) }));
+  const b = vectorBBox(sh, edit);
+  return Object.assign({}, sh, { segments: segs, bbox: [b.x, b.y, b.w, b.h] });
 }
 const vectorShapeCache = new Map();
 async function pickVectorNear(idx, px, py, scaleVal) {
@@ -1130,7 +1179,10 @@ async function pickVectorNear(idx, px, py, scaleVal) {
   const tol = Math.max(3, 10 / Math.max(scaleVal || scale, 0.2));
   let best = null;
   for (const sh of shapes) {
-    const d = shapeHitDistance(sh, px, py);
+    const edit = vectorEditOf(pg, sh.index);
+    if (edit.delete) continue; // 已刪除形狀不可再點選
+    const testSh = transformedShapeForHit(sh, edit);
+    const d = shapeHitDistance(testSh, px, py);
     if (d <= tol && (!best || d < best.dist)) best = { shape: sh, dist: d, tol };
   }
   return best;
@@ -1141,73 +1193,150 @@ async function pickVectorAt(idx, px, py, scaleVal) {
 }
 function selectVector(pageIdx, shape) {
   selectedVector = shape ? { pageIdx, shape } : null;
-  if (shape) { selectedId = null; multiSel.clear(); }
+  if (shape) {
+    if (pages[pageIdx]) rememberVectorShape(pages[pageIdx], shape);
+    selectedId = null; multiSel.clear();
+  }
   drawOverlay();
+}
+function traceVectorSegments(ctx, segments, xfPt) {
+  ctx.beginPath();
+  for (const seg of (segments || [])) {
+    if (seg.op === 'h') { ctx.closePath(); continue; }
+    if (seg.op === 're') {
+      seg.pts.forEach((p, i) => {
+        const v = pdfToView(...xfPt(p));
+        i ? ctx.lineTo(v[0], v[1]) : ctx.moveTo(v[0], v[1]);
+      });
+      ctx.closePath(); continue;
+    }
+    const pts = seg.pts.map(p => pdfToView(...xfPt(p)));
+    if (seg.op === 'm' && pts[0]) ctx.moveTo(pts[0][0], pts[0][1]);
+    else if (seg.op === 'l' && pts[0]) ctx.lineTo(pts[0][0], pts[0][1]);
+    else if (seg.op === 'c' && pts.length >= 3) ctx.bezierCurveTo(pts[0][0], pts[0][1], pts[1][0], pts[1][1], pts[2][0], pts[2][1]);
+    else if ((seg.op === 'v' || seg.op === 'y') && pts.length) ctx.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]);
+  }
+}
+function sampleVectorMaskBg(sh) {
+  try {
+    const pdfCanvas = $('#pdf-canvas');
+    if (!pdfCanvas || !pdfCanvas.width || !pdfCanvas.height) return '#ffffff';
+    const dpr = pdfCanvas.width / Math.max(1, pdfCanvas.clientWidth || pdfCanvas.width);
+    const [bx, by, bw, bh] = sh.bbox || [0, 0, 0, 0];
+    const tl = pdfToView(bx, by + bh), br = pdfToView(bx + bw, by);
+    const pad = Math.max(4, Math.ceil(((sh.lineWidth || 1) * scale + 4) * dpr));
+    const x0 = Math.max(0, Math.floor(Math.min(tl[0], br[0]) * dpr) - pad);
+    const y0 = Math.max(0, Math.floor(Math.min(tl[1], br[1]) * dpr) - pad);
+    const x1 = Math.min(pdfCanvas.width - 1, Math.ceil(Math.max(tl[0], br[0]) * dpr) + pad);
+    const y1 = Math.min(pdfCanvas.height - 1, Math.ceil(Math.max(tl[1], br[1]) * dpr) + pad);
+    const w = x1 - x0 + 1, h = y1 - y0 + 1;
+    if (w <= 0 || h <= 0 || w * h > 400000) return '#ffffff';
+    const data = pdfCanvas.getContext('2d').getImageData(x0, y0, w, h).data;
+    if (window.TranslateReplaceCore && window.TranslateReplaceCore.sampleDominantBg) {
+      return window.TranslateReplaceCore.sampleDominantBg(data, w, h, { step: Math.max(1, Math.floor(Math.max(w, h) / 60)) }) || '#ffffff';
+    }
+  } catch (e) { /* ignore */ }
+  return '#ffffff';
+}
+/* #406 已編輯／刪除向量形狀持久預覽：取消選取後仍遮蓋原路徑（背景無殘留）
+   並以實際顏色、有效線寬與新位置繪製；刪除只遮原路徑，不再留殘線或紅叉。 */
+function drawEditedVectors(ctx) {
+  const pg = curPage();
+  const edits = (pg && pg.vectorEdits) || [];
+  if (!edits.length) return;
+  for (const edit of edits) {
+    if (!isVectorEdited(edit)) continue;
+    const sh = getVectorShape(pg, edit.index);
+    if (!sh || !sh.segments) continue;
+    const maskBg = sampleVectorMaskBg(sh);
+    // 1. 遮住原路徑（擦除原線／原形狀，不留背景殘留）
+    ctx.save();
+    ctx.strokeStyle = maskBg;
+    ctx.fillStyle = maskBg;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = Math.max(2.5, (sh.lineWidth || 1) * scale + 2.5);
+    traceVectorSegments(ctx, sh.segments, p => p);
+    if (sh.paint !== 'stroke') ctx.fill();
+    if (sh.paint !== 'fill') ctx.stroke();
+    ctx.restore();
+    if (edit.delete) continue;
+    // 2. 以實際顏色、線寬與編輯後座標繪製新路徑
+    const sx = edit.scaleX != null ? edit.scaleX : 1, sy = edit.scaleY != null ? edit.scaleY : 1;
+    const ox = sh.bbox[0], oy = sh.bbox[1];
+    let ptIdx = 0;
+    const xf = p => {
+      const q = (edit.points && ptIdx < edit.points.length) ? edit.points[ptIdx] : p;
+      ptIdx++;
+      if (edit.points) return [q[0] + (edit.dx || 0), q[1] + (edit.dy || 0)];
+      return [ox + (p[0] - ox) * sx + (edit.dx || 0), oy + (p[1] - oy) * sy + (edit.dy || 0)];
+    };
+    ctx.save();
+    const strokeHex = edit.stroke || (window.V8Core ? window.V8Core.rgbArrToHex(sh.stroke) : '#000000');
+    const fillHex = edit.fill || (window.V8Core ? window.V8Core.rgbArrToHex(sh.fill) : '#000000');
+    ctx.strokeStyle = strokeHex;
+    ctx.fillStyle = fillHex;
+    ctx.lineWidth = Math.max(0.75, (edit.lineWidth != null ? edit.lineWidth : (sh.lineWidth || 1)) * scale);
+    ctx.lineCap = sh.cap === 1 ? 'round' : sh.cap === 2 ? 'square' : 'butt';
+    ctx.lineJoin = sh.join === 1 ? 'round' : sh.join === 2 ? 'bevel' : 'miter';
+    if (sh.dash && sh.dash.array && sh.dash.array.length)
+      ctx.setLineDash(sh.dash.array.map(v => Math.max(0.5, v * scale)));
+    traceVectorSegments(ctx, sh.segments, xf);
+    if (sh.paint !== 'stroke') ctx.fill();
+    if (sh.paint !== 'fill') ctx.stroke();
+    ctx.restore();
+  }
 }
 function drawVectorSelection(ctx) {
   if (!selectedVector || selectedVector.pageIdx !== current) return;
   const pg = curPage(), sh = selectedVector.shape;
   const edit = vectorEditOf(pg, sh.index);
+  const edited = isVectorEdited(edit);
   const b = vectorBBox(sh, edit);
-  const sx = edit.scaleX != null ? edit.scaleX : 1, sy = edit.scaleY != null ? edit.scaleY : 1;
-  const ox = sh.bbox[0], oy = sh.bbox[1];
-  let ptIdx = 0;
-  const xf = p => {
-    const q = (edit.points && ptIdx < edit.points.length) ? edit.points[ptIdx] : p;
-    ptIdx++;
-    if (edit.points) return [q[0] + (edit.dx || 0), q[1] + (edit.dy || 0)];
-    return [ox + (p[0] - ox) * sx + (edit.dx || 0), oy + (p[1] - oy) * sy + (edit.dy || 0)];
-  };
   ctx.save();
-  // 預覽改寫後路徑（藍）；原圖形存檔改寫前仍在底層，刪除以紅叉標示
-  ctx.strokeStyle = edit.delete ? '#d32f2f' : '#1565c0';
-  ctx.fillStyle = 'rgba(21,101,192,.18)';
-  ctx.lineWidth = Math.max(1.5, (edit.lineWidth || sh.lineWidth || 1) * scale);
-  if (sh.dash && sh.dash.array && sh.dash.array.length)
-    ctx.setLineDash(sh.dash.array.map(v => v * scale));
-  ctx.beginPath();
-  let cur = null;
-  for (const seg of (sh.segments || [])) {
-    if (seg.op === 'h') { ctx.closePath(); continue; }
-    if (seg.op === 're') {
-      seg.pts.forEach((p, i) => { const v = pdfToView(...xf(p)); i ? ctx.lineTo(v[0], v[1]) : ctx.moveTo(v[0], v[1]); });
-      ctx.closePath(); continue;
-    }
-    const pts = seg.pts.map(p => pdfToView(...xf(p)));
-    if (seg.op === 'm') ctx.moveTo(pts[0][0], pts[0][1]);
-    else if (seg.op === 'l') ctx.lineTo(pts[0][0], pts[0][1]);
-    else if (seg.op === 'c') ctx.bezierCurveTo(pts[0][0], pts[0][1], pts[1][0], pts[1][1], pts[2][0], pts[2][1]);
-    else if (seg.op === 'v' || seg.op === 'y') ctx.lineTo(pts[pts.length - 1][0], pts[pts.length - 1][1]);
-    cur = pts[pts.length - 1];
+  // #406 未編輯只畫細藍高亮（不蓋粗藍線）；已編輯已由 drawEditedVectors 畫實際顏色/粗細
+  if (!edited) {
+    ctx.strokeStyle = 'rgba(21,101,192,0.85)';
+    ctx.fillStyle = 'rgba(21,101,192,0.12)';
+    ctx.lineWidth = Math.min(2.5, Math.max(1.2, (sh.lineWidth || 1) * scale));
+    if (sh.dash && sh.dash.array && sh.dash.array.length)
+      ctx.setLineDash(sh.dash.array.map(v => Math.max(0.5, v * scale)));
+    traceVectorSegments(ctx, sh.segments, p => p);
+    if (sh.paint !== 'stroke') ctx.fill();
+    if (sh.paint !== 'fill') ctx.stroke();
+    ctx.setLineDash([]);
   }
-  if (sh.paint !== 'stroke') ctx.fill();
-  if (sh.paint !== 'fill') ctx.stroke();
-  ctx.setLineDash([]);
   const tl = pdfToView(b.x, b.y + b.h), br = pdfToView(b.x + b.w, b.y);
-  ctx.strokeStyle = '#1565c0'; ctx.lineWidth = 1.5;
+  ctx.strokeStyle = edit.delete ? '#d32f2f' : '#1565c0';
+  ctx.lineWidth = 1.25;
+  if (edit.delete) ctx.setLineDash([4, 3]);
   ctx.strokeRect(tl[0], tl[1], br[0] - tl[0], br[1] - tl[1]);
-  if (edit.delete) {
-    ctx.strokeStyle = '#d32f2f'; ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.moveTo(tl[0], tl[1]); ctx.lineTo(br[0], br[1]);
-    ctx.moveTo(br[0], tl[1]); ctx.lineTo(tl[0], br[1]); ctx.stroke();
-  }
-  const cx = (tl[0] + br[0]) / 2, cy = (tl[1] + br[1]) / 2;
-  [[tl[0], tl[1]], [cx, tl[1]], [br[0], tl[1]], [tl[0], cy], [br[0], cy],
-   [tl[0], br[1]], [cx, br[1]], [br[0], br[1]]].forEach(([x, y]) => {
-    ctx.fillStyle = '#fff'; ctx.strokeStyle = '#1565c0'; ctx.lineWidth = 1.5;
-    ctx.fillRect(x - 5, y - 5, 10, 10); ctx.strokeRect(x - 5, y - 5, 10, 10);
-  });
-  // 節點（m/l 端點）小圓點：可拖曳改端點，參考編輯內容操作
-  let nIdx = 0;
-  for (const seg of (sh.segments || [])) {
-    for (const p of (seg.pts || [])) {
-      const q = (edit.points && nIdx < edit.points.length) ? edit.points[nIdx] : p;
-      const isNode = seg.op === 'm' || seg.op === 'l';
-      nIdx++;
-      if (!isNode) continue;
-      const v = pdfToView(q[0] + (edit.dx || 0), q[1] + (edit.dy || 0));
-      ctx.fillStyle = '#fff'; ctx.strokeStyle = '#e65100'; ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.arc(v[0], v[1], 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.setLineDash([]);
+  if (!edit.delete) {
+    if ((sh.bbox && sh.bbox[2] > 1 && sh.bbox[3] > 1)) {
+      const cx = (tl[0] + br[0]) / 2, cy = (tl[1] + br[1]) / 2;
+      [[tl[0], tl[1]], [cx, tl[1]], [br[0], tl[1]], [tl[0], cy], [br[0], cy],
+       [tl[0], br[1]], [cx, br[1]], [br[0], br[1]]].forEach(([x, y]) => {
+        ctx.fillStyle = '#fff'; ctx.strokeStyle = '#1565c0'; ctx.lineWidth = 1.5;
+        ctx.fillRect(x - 5, y - 5, 10, 10); ctx.strokeRect(x - 5, y - 5, 10, 10);
+      });
+    }
+    // 節點（m/l 端點）小圓點：可拖曳改端點，參考編輯內容操作
+    let nIdx = 0;
+    const sx = edit.scaleX != null ? edit.scaleX : 1, sy = edit.scaleY != null ? edit.scaleY : 1;
+    const ox = sh.bbox[0], oy = sh.bbox[1];
+    for (const seg of (sh.segments || [])) {
+      for (const p of (seg.pts || [])) {
+        const q = (edit.points && nIdx < edit.points.length)
+          ? edit.points[nIdx]
+          : [ox + (p[0] - ox) * sx, oy + (p[1] - oy) * sy];
+        const isNode = seg.op === 'm' || seg.op === 'l';
+        nIdx++;
+        if (!isNode) continue;
+        const v = pdfToView(q[0] + (edit.dx || 0), q[1] + (edit.dy || 0));
+        ctx.fillStyle = '#fff'; ctx.strokeStyle = '#e65100'; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.arc(v[0], v[1], 4, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      }
     }
   }
   ctx.restore();
@@ -1528,23 +1657,26 @@ function drawSecondPageAnns(pg, vs, cssW, cssH, dpr) {
       ctx.stroke();
     } else if (['text', 'typewriter', 'textblock', 'cover', 'note', 'callout', 'stamp', 'placeholder', 'proof'].includes(a.type) && (a.text || a.type === 'cover' || a.type === 'textblock')) {
       const bg2 = a.type === 'callout' ? (a.bg || a.fill) : a.bg;
-      if (bg2 && bg2 !== 'transparent') {
-        ctx.fillStyle = bg2;
-        if (a.type === 'textblock' && a.preserveBackground && a.eraseRect) {
-          // 翻譯取代取樣底色：逐行緊貼遮蓋，不遮分隔線/表格線/警告框線
+      const coverColor2 = (a.coverBg && a.coverBg !== 'transparent')
+        ? a.coverBg : (bg2 && bg2 !== 'transparent' ? bg2 : null);
+      if (a.type === 'textblock' && a.preserveBackground && a.eraseRect) {
+        // #408 翻譯取代／保留底色：只在有取樣到原底色時緊貼遮原文，取不到不貼白塊
+        if (coverColor2) {
+          ctx.fillStyle = coverColor2;
           if (a.coverPolys && a.coverPolys.length && Math.abs(a.origAngle || 0) > 3)
             a.coverPolys.forEach(poly => { ctx.beginPath();
               poly.forEach((q, qi) => qi ? ctx.lineTo(X(q[0]), Y(q[1])) : ctx.moveTo(X(q[0]), Y(q[1])));
               ctx.closePath(); ctx.fill(); });
           else (a.coverRects && a.coverRects.length ? a.coverRects : [a.eraseRect])
             .forEach(r => ctx.fillRect(X(r.x), Y(r.y + r.h), r.w * k, r.h * k));
-        } else {
-          if (a.type === 'textblock' && a.cover !== false && a.eraseRect)
-            ctx.fillRect(X(a.eraseRect.x), Y(a.eraseRect.y + a.eraseRect.h),
-              a.eraseRect.w * k, a.eraseRect.h * k);
-          ctx.fillRect(X(a.x - 2), Y((a.yTop != null ? a.yTop : a.y + (a.h || 0)) + 3),
-            ((a.w || 300) + 4) * k, ((a.h || (a.size || 14) * 1.4) + 6) * k);
         }
+      } else if (bg2 && bg2 !== 'transparent') {
+        ctx.fillStyle = bg2;
+        if (a.type === 'textblock' && a.cover !== false && a.eraseRect)
+          ctx.fillRect(X(a.eraseRect.x), Y(a.eraseRect.y + a.eraseRect.h),
+            a.eraseRect.w * k, a.eraseRect.h * k);
+        ctx.fillRect(X(a.x - 2), Y((a.yTop != null ? a.yTop : a.y + (a.h || 0)) + 3),
+          ((a.w || 300) + 4) * k, ((a.h || (a.size || 14) * 1.4) + 6) * k);
       } else if (a.type === 'textblock' && a.cover !== false && !a.bg) {
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(X(a.x - 2), Y(a.y + a.h + 3), (a.w + 4) * k, (a.h + 6) * k);
@@ -1646,6 +1778,7 @@ function drawOverlay() {
   if (rulersOn) drawRulers(ctx);
   drawGuides(ctx);
   drawWatermarkPreview(ctx);
+  drawEditedVectors(ctx);
   const anns = curPage().anns.concat(draftAnn ? [draftAnn] : []);
   for (const a of anns) drawAnn(ctx, a);
   /* 貼上/新增/刪除/移動/編輯文字/翻譯取代/復原等改頁操作最後都會
@@ -1862,9 +1995,12 @@ function drawAnn(ctx, a) {
           borderColor: a.borderColor, borderWidth: a.lineWidth });
       break;
     case 'textblock': {
-      if ((a.bg !== 'transparent' || a.translatedByAgent) && (a.cover !== false || a.bg)) {
-        ctx.fillStyle = (a.bg && a.bg !== 'transparent') ? a.bg : '#ffffff';
-        if (a.preserveBackground && a.eraseRect) {
+      const coverColor = (a.coverBg && a.coverBg !== 'transparent')
+        ? a.coverBg : (a.bg && a.bg !== 'transparent' ? a.bg : null);
+      if (a.preserveBackground && a.eraseRect) {
+        // #408 譯文／保留底色：只在有取樣到原底色時緊貼遮原文，取不到不硬貼白塊
+        if (coverColor) {
+          ctx.fillStyle = coverColor;
           if (a.coverPolys && a.coverPolys.length && Math.abs(a.origAngle || 0) > 3)
             a.coverPolys.forEach(poly => { ctx.beginPath();
               poly.forEach((q, qi) => { const [vx, vy] = pdfToView(q[0], q[1]);
@@ -1873,14 +2009,15 @@ function drawAnn(ctx, a) {
           else (a.coverRects && a.coverRects.length ? a.coverRects : [a.eraseRect])
             .forEach(r => { const [ex, ey] = pdfToView(r.x, r.y + r.h);
               ctx.fillRect(ex, ey, r.w * scale, r.h * scale); });
-        } else {
-          if (a.cover !== false && a.eraseRect) { // 區塊拖移後原文處也要遮住（#53）
-            const [ex, ey] = pdfToView(a.eraseRect.x, a.eraseRect.y + a.eraseRect.h);
-            ctx.fillRect(ex, ey, a.eraseRect.w * scale, a.eraseRect.h * scale);
-          }
-          const [cx, cy] = pdfToView(a.x - 2, a.y + a.h + 3);
-          ctx.fillRect(cx, cy, (a.w + 4) * scale, (a.h + 6) * scale);
         }
+      } else if (a.bg !== 'transparent' && (a.cover !== false || a.bg)) {
+        ctx.fillStyle = (a.bg && a.bg !== 'transparent') ? a.bg : '#ffffff';
+        if (a.cover !== false && a.eraseRect) { // 區塊拖移後原文處也要遮住（#53）
+          const [ex, ey] = pdfToView(a.eraseRect.x, a.eraseRect.y + a.eraseRect.h);
+          ctx.fillRect(ex, ey, a.eraseRect.w * scale, a.eraseRect.h * scale);
+        }
+        const [cx, cy] = pdfToView(a.x - 2, a.y + a.h + 3);
+        ctx.fillRect(cx, cy, (a.w + 4) * scale, (a.h + 6) * scale);
       }
       if (/^#[0-9a-f]{6}$/i.test(a.borderColor || '')) { ctx.strokeStyle = a.borderColor;
         ctx.lineWidth = Math.max(0.5, (a.lineWidth || 1) * scale);
@@ -5395,7 +5532,8 @@ async function deleteSelected() {
   if (selectedVector && pages[selectedVector.pageIdx]) {
     pushHistory();
     applyVectorEdit(selectedVector.pageIdx, selectedVector.shape, { delete: true });
-    status('向量形狀已標記刪除（紅叉預覽），存檔時真移除；Ctrl+Z 可復原');
+    selectedVector = null;
+    status('向量形狀已刪除，存檔時真移除；Ctrl+Z 可復原');
     drawOverlay(); return;
   }
   if (!pages.length || (selectedId == null && !multiSel.size)) { status('請先用「選取」點選一個註解'); return; }
@@ -9886,7 +10024,7 @@ window.AppBridge = {
   get selectedId() { return selectedId; },
   get selectedVector() { return selectedVector; },
   set selectedVector(v) { selectedVector = v; },
-  vectorEditOf, vectorBBox, applyVectorEdit, pickVectorAt, pickVectorNear, selectVector,
+  vectorEditOf, vectorBBox, applyVectorEdit, rememberVectorShape, pickVectorAt, pickVectorNear, selectVector,
   set selectedId(v) { selectedId = v; },
   get multiSel() { return multiSel; },
   get undoStack() { return undoStack; },

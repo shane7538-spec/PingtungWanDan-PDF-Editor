@@ -47,7 +47,8 @@ check('釘選狀態切換＋選擇記住（aiDockPinned localStorage）',
   shell.includes("pin.setAttribute('aria-pressed', aiDockPinned ? 'true' : 'false')"));
 check('移開/點文件區自動收合、滑過 AI 入口浮出',
   shell.includes("aiDock.addEventListener('mouseleave', scheduleAiHide)") &&
-  shell.includes("$('#viewer-wrap').addEventListener('mousedown', hideAiDockAuto)") &&
+  shell.includes("document.addEventListener('pointerdown'") &&
+  shell.includes('hideAiDockAuto()') &&
   shell.includes('button[data-side="ai"]') &&
   shell.includes('aiDock.hidden = false'));
 check('打字中/操作中不收合（焦點在輸入欄或對話框開著）',

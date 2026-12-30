@@ -1800,7 +1800,7 @@ html[lang="ru"] .rb-sm .rb-label {
    改為同位置（右側全高）浮動覆蓋，不佔版面、不擠壓頁面；
    圖片編輯器右側面板同理浮動，舞台不被擠壓。 */
 #main{position:relative}
-#props{position:absolute;top:0;right:0;bottom:0;z-index:60;flex:none;
+#props{position:absolute;top:0;right:0;bottom:0;z-index:68;flex:none;
   box-shadow:-10px 0 28px rgba(10,40,80,.28)}
 body.dark #props{background:var(--panel)}
 #ie-main{position:relative}

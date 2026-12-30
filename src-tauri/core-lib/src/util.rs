@@ -120,6 +120,7 @@ fn expand_env_prefix(path: &str) -> String {
 /// 安靜運行外部程式，不彈 CMD 視窗（Windows CREATE_NO_WINDOW）。
 /// 所有外部程序一律經此建立，守門測試掃描禁止直接 Command::new。
 pub fn no_window_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }

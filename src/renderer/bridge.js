@@ -313,7 +313,7 @@
     var forge = window.forge;
     if (!forge) throw new Error('簽章元件載入失敗，請重新開啟程式再試');
     var PDFLib = window.PDFLib;
-    var doc = await PDFLib.PDFDocument.load(bytes);
+    var doc = await PDFLib.PDFDocument.load(bytes, { ignoreEncryption: true });
     if (!doc.getPageCount()) throw new Error('文件沒有頁面，無法簽署');
     var page = doc.getPage(0);
     var ctx = doc.context;
